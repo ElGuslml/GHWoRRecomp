@@ -1,0 +1,15 @@
+# Characters imported from other Guitar Hero games (src/imported_characters.cpp, ghwor_imported_characters, on;
+# local_docs/87). Their pieces are in an archive of our own, registered with the game's archive manager before
+# cas_pieces.
+[[midasm_hook]]
+address = 0x825084CC   # bl 0x82507B48 (sub_82508470 = LoadArchive: the archive's registration, r3 manager, r4 path)
+name = "GHWoRImportedArchiveHook"
+registers = ["r1", "r3", "r4", "r5"]
+[[midasm_hook]]
+address = 0x821CDD18   # mr r3,r26 (CharacterProfileInitGlobalTags, sub_821CDC18: r30 = the profiles' sum, before the store)
+name = "GHWoRImportedChecksumHook"
+registers = ["r30"]
+[[midasm_hook]]
+address = 0x8243C1EC   # stw r10,0(r31) (sub_8243C138: r10 = r4 = the `<skeleton>_default` animation's key, before its lookup)
+name = "GHWoRImportedDefaultAnimHook"
+registers = ["r4", "r10"]
