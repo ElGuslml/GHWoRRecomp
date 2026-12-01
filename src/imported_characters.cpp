@@ -43,6 +43,10 @@ REXCVAR_DEFINE_BOOL(ghwor_imported_characters, true, "GHWoR",
                     "Load the characters the launcher imported from other Guitar Hero games (the archive "
                     "pak\\archive\\cas_imported.pak, registered before the game's cas_pieces). false = not loaded");
 
+REXCVAR_DEFINE_STRING(imported_characters_off, "", "GHWoR",
+                      "The imported characters left out of the game (the launcher's Mods > Characters): their ids in "
+                      "the definitions (GH3_Axel_1, ...), separated by |");
+
 // The archive manager's registration (LoadArchive's call): r3 = the manager, r4 = the archive's path (a C string,
 // without ".xen"), r5 = 1 to check the files' names against their descriptions (LoadArchive's
 // verify_filenames_match_descs, 1 unless a script says 0). Returns 0 when the archive cannot be used.
@@ -924,6 +928,25 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
   }
   if (!registered) {
     return;
+  }
+  // The characters the player switched off in the launcher (imported_characters_off): not added at all.
+  {
+    const std::string off = REXCVAR_GET(imported_characters_off);
+    std::vector<std::string> ids;
+    for (size_t a = 0; a <= off.size();) {
+      size_t b = off.find('|', a);
+      if (b == std::string::npos) b = off.size();
+      if (b > a) ids.push_back(off.substr(a, b - a));
+      a = b + 1;
+    }
+    const size_t before = characters.size();
+    std::erase_if(characters, [&](const Character& c) {
+      return std::find(ids.begin(), ids.end(), c.Get("id")) != ids.end();
+    });
+    if (characters.size() != before) {
+      REXLOG_INFO("[imported characters] {} switched off in the launcher (imported_characters_off)",
+                  before - characters.size());
+    }
   }
   std::vector<ScriptAlias> aliases;
   std::vector<uint32_t> profiles;
