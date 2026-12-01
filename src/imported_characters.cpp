@@ -1,16 +1,17 @@
 // Characters imported from other Guitar Hero games (local_docs/87; work in progress on feat/imported-characters).
 //
-// The launcher converts them from the player's own files into WoR's formats and writes their pieces (skins, textures,
-// skeletons) into an archive of our own, pak\archive\cas_imported.pak and its .pab, in the game data's overlay.
-// guitar_startup_critical_loads loads the game's archives with the script function LoadArchive (sub_82508470); for
-// 'pak\archive\cas_pieces.pak' (no cache) that only registers the archive with the archive manager (sub_82507B48,
-// which appends the archive's 44-byte record to the manager's vector at +12). Just before that call (0x825084CC),
-// when the path is cas_pieces' and our archive exists, ours is registered the same way, first, and the characters of
-// pak\archive\cas_imported.txt go into the game's lists (below). Two more hooks keep the game whole with them: the
-// save's checksum (GHWoRImportedChecksumHook) and the `_default` animation of their skeletons
+// The launcher converts them from the player's own files into WoR's formats (RecompLauncher's character_import.cpp)
+// and writes their pieces (skins, textures, skeletons) into an archive of our own per source game,
+// pak\archive\cas_imported_<game>.pak and its .pab, with their definitions in cas_imported_<game>.txt, a mod pack of
+// its own each (Mods\imported-<game>). guitar_startup_critical_loads loads the game's archives with the script
+// function LoadArchive (sub_82508470); for 'pak\archive\cas_pieces.pak' (no cache) that only registers the archive
+// with the archive manager (sub_82507B48, which appends the archive's 44-byte record to the manager's vector at +12).
+// Just before that call (0x825084CC), when the path is cas_pieces', each of our archives there is registered the same
+// way, first, and its definitions' characters go into the game's lists (below). Two more hooks keep the game whole
+// with them: the save's checksum (GHWoRImportedChecksumHook) and the `_default` animation of their skeletons
 // (GHWoRImportedDefaultAnimHook).
 //
-// ghwor_imported_characters = false: our archive is not registered (the game as it ships).
+// ghwor_imported_characters = false: our archives are not registered (the game as it ships).
 
 #include <rex/cvar.h>
 #include <rex/filesystem/vfs.h>
@@ -49,8 +50,11 @@ REX_IMPORT(__imp__sub_82507B48, RegisterArchive, uint32_t(uint32_t, uint32_t, ui
 
 namespace {
 
-constexpr char kOurArchive[] = "pak\\archive\\cas_imported.pak";
-constexpr char kOurArchiveFile[] = "game:\\data\\pak\\archive\\cas_imported.pak.xen";
+// Our archives: one per source game (the launcher's character_import.h SourceGames, the menu's kGames order), and
+// cas_imported, a development pack's (local_docs/87's prototype).
+constexpr const char* kOurArchives[] = {"cas_imported_gh3", "cas_imported_gha", "cas_imported_ghm",
+                                        "cas_imported_ghsh", "cas_imported_gh5", "cas_imported_bh",
+                                        "cas_imported_ghvh", "cas_imported"};
 constexpr char kCasPieces[] = "pak\\archive\\cas_pieces.pak";
 // The frame the call's stack starts below the live r1 at (as src/star_power_reverb.cpp's GuestCall).
 constexpr uint32_t kCallFrame = 0x80;
@@ -147,7 +151,6 @@ uint32_t g_pending_checksum_offset = 0;
 // (guitar_startup_async_init): added after it, ForEachInCAS (sub_824E0AB0) found no entry for them and the lobby
 // crashed on a null struct when the rocker choice was reached.
 
-constexpr char kDefinitionsFile[] = "game:\\data\\pak\\archive\\cas_imported.txt";
 constexpr uint32_t kGlobalTable = 0x82986970;  // src/script_globals.cpp: the interpreter's globals
 constexpr uint8_t kTypeWideString = 4;
 constexpr uint8_t kTypeStruct = 10;
@@ -208,10 +211,11 @@ std::string ReadGameFile(rex::filesystem::VirtualFileSystem* fs, const char* pat
   return text;
 }
 
-std::vector<Character> ReadDefinitions(rex::filesystem::VirtualFileSystem* fs) {
-  std::vector<Character> out;
-  const std::string text = ReadGameFile(fs, kDefinitionsFile, 4u << 20);
+// An archive's definitions (pak\archive\<archive>.txt) appended to `out`.
+void ReadDefinitions(rex::filesystem::VirtualFileSystem* fs, const std::string& archive, std::vector<Character>& out) {
+  const std::string text = ReadGameFile(fs, ("game:\\data\\pak\\archive\\" + archive + ".txt").c_str(), 4u << 20);
   size_t at = 0;
+  bool in_block = false;
   while (at < text.size()) {
     size_t end = text.find('\n', at);
     if (end == std::string::npos) end = text.size();
@@ -220,13 +224,13 @@ std::vector<Character> ReadDefinitions(rex::filesystem::VirtualFileSystem* fs) {
     if (line.empty() || line[0] == '#') continue;
     if (line == "[character]") {
       out.emplace_back();
+      in_block = true;
       continue;
     }
     const size_t eq = line.find('=');
-    if (eq == std::string::npos || out.empty()) continue;
+    if (eq == std::string::npos || !in_block) continue;
     out.back().fields[Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
   }
-  return out;
 }
 
 // Guest memory, big-endian.
@@ -869,7 +873,7 @@ int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memo
 }  // namespace
 
 // [[midasm_hook]] 0x825084CC (hooks/imported_characters.toml; sub_82508470 = LoadArchive, at bl 0x82507B48): r3 the
-// archive manager, r4 the path, r5 the check. Our archive is registered first, once, for cas_pieces' call.
+// archive manager, r4 the path, r5 the check. Our archives are registered first, once, for cas_pieces' call.
 void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
   if (!REXCVAR_GET(ghwor_imported_characters)) {
     return;
@@ -879,38 +883,53 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
     return;
   }
   rex::filesystem::VirtualFileSystem* fs = REX_KERNEL_FS();
-  if (!fs || !fs->ResolvePath(kOurArchiveFile)) {
-    REXLOG_INFO("[imported characters] no {}: no character imported", kOurArchive);
+  std::vector<std::string> present;
+  for (const char* name : kOurArchives) {
+    if (fs && fs->ResolvePath("game:\\data\\pak\\archive\\" + std::string(name) + ".pak.xen")) present.push_back(name);
+  }
+  if (present.empty()) {
+    REXLOG_INFO("[imported characters] no pak\\archive\\cas_imported_<game>.pak: no character imported");
     return;
   }
   PPCContext* ctx = LiveContext(r1);
   rex::system::KernelState* kernel = rex::system::kernel_state();
   if (!ctx || !kernel || !kernel->memory()) {
-    REXLOG_WARN("[imported characters] no guest context at LoadArchive: {} not registered", kOurArchive);
+    REXLOG_WARN("[imported characters] no guest context at LoadArchive: our archives not registered");
     return;
   }
-  const uint32_t path = kernel->memory()->SystemHeapAlloc(sizeof(kOurArchive));
-  if (!path) {
-    REXLOG_WARN("[imported characters] no guest memory for the path: {} not registered", kOurArchive);
+  std::vector<Character> characters;
+  int registered = 0;
+  for (const std::string& name : present) {
+    const std::string archive = "pak\\archive\\" + name + ".pak";
+    const uint32_t path = kernel->memory()->SystemHeapAlloc(uint32_t(archive.size() + 1));
+    if (!path) {
+      REXLOG_WARN("[imported characters] no guest memory for the path: {} not registered", archive);
+      continue;
+    }
+    std::memcpy(base + path, archive.c_str(), archive.size() + 1);
+    uint32_t ok = 0;
+    {
+      GuestCall call(*ctx);
+      ok = call(RegisterArchive, base, r3.u32, path, r5.u32);
+    }
+    if (!ok) {
+      REXLOG_WARN("[imported characters] {} refused by the archive manager (an empty or damaged archive)", archive);
+      continue;
+    }
+    ++registered;
+    const size_t before = characters.size();
+    ReadDefinitions(fs, name, characters);
+    REXLOG_INFO("[imported characters] {} registered before cas_pieces, {} characters defined", archive,
+                characters.size() - before);
+  }
+  if (!registered) {
     return;
   }
-  std::memcpy(base + path, kOurArchive, sizeof(kOurArchive));
-  uint32_t ok = 0;
-  {
-    GuestCall call(*ctx);
-    ok = call(RegisterArchive, base, r3.u32, path, r5.u32);
-  }
-  if (!ok) {
-    REXLOG_WARN("[imported characters] {} refused by the archive manager (an empty or damaged archive)", kOurArchive);
-    return;
-  }
-  REXLOG_INFO("[imported characters] {} registered before cas_pieces", kOurArchive);
-  const std::vector<Character> characters = ReadDefinitions(fs);
   std::vector<ScriptAlias> aliases;
   std::vector<uint32_t> profiles;
   std::vector<MenuEntry> menu;
   if (characters.empty()) {
-    REXLOG_INFO("[imported characters] no definitions ({}): the archive's pieces only", kDefinitionsFile);
+    REXLOG_INFO("[imported characters] no definitions: the archives' pieces only");
   } else {
     const int added = AddCharacters(base, kernel->memory(), characters, aliases, profiles, menu);
     REXLOG_INFO("[imported characters] {} of {} characters added to CAS_Full_Body and imported_profiles_1..{}", added,
