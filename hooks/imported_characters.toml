@@ -13,3 +13,7 @@ registers = ["r30"]
 address = 0x8243C1EC   # stw r10,0(r31) (sub_8243C138: r10 = r4 = the `<skeleton>_default` animation's key, before its lookup)
 name = "GHWoRImportedDefaultAnimHook"
 registers = ["r4", "r10"]
+[[midasm_hook]]
+address = 0x82509044   # bl 0x825087C8 (sub_82508FC0, making the archive manager: r4 = its archives' room, 4)
+name = "GHWoRImportedArchiveRoomHook"
+registers = ["r4"]

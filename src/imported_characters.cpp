@@ -7,9 +7,10 @@
 // function LoadArchive (sub_82508470); for 'pak\archive\cas_pieces.pak' (no cache) that only registers the archive
 // with the archive manager (sub_82507B48, which appends the archive's 44-byte record to the manager's vector at +12).
 // Just before that call (0x825084CC), when the path is cas_pieces', each of our archives there is registered the same
-// way, first, and its definitions' characters go into the game's lists (below). Two more hooks keep the game whole
-// with them: the save's checksum (GHWoRImportedChecksumHook) and the `_default` animation of their skeletons
-// (GHWoRImportedDefaultAnimHook).
+// way, first, and its definitions' characters go into the game's lists (below). The manager's vector has the room
+// its script function asks for (4) and never grows, so GHWoRImportedArchiveRoomHook adds a record for each of ours
+// when the manager is made. Two more hooks keep the game whole with them: the save's checksum
+// (GHWoRImportedChecksumHook) and the `_default` animation of their skeletons (GHWoRImportedDefaultAnimHook).
 //
 // ghwor_imported_characters = false: our archives are not registered (the game as it ships).
 
@@ -115,6 +116,8 @@ bool GuestStringIs(const uint8_t* base, uint32_t address, const char* text) {
 }
 
 std::atomic<bool> g_done{false};
+// The archive manager's records added for ours (GHWoRImportedArchiveRoomHook): 0 when it was made without them.
+std::atomic<uint32_t> g_archive_room{0};
 
 // What our profiles add to globaltag_checksum, taken back out of it (GHWoRImportedChecksumHook); set from
 // g_pending_checksum_offset only when our profiles will be registered (our register_initial_character_profiles).
@@ -903,8 +906,22 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
   }
   std::vector<Character> characters;
   int registered = 0;
+  const uint32_t room = g_archive_room.load(std::memory_order_relaxed);
   for (const std::string& name : present) {
     const std::string archive = "pak\\archive\\" + name + ".pak";
+    // The manager's archives: a vector of 44-byte records at +12 (begin, end, capacity end) whose append never grows
+    // it: past its capacity it writes over what follows (a crash in the next file lookup, 2026-11-30, with three of
+    // ours and cas_pieces after them in the game's 4). Ours go only into the records GHWoRImportedArchiveRoomHook
+    // added, so the game's own archives keep theirs.
+    const uint32_t begin = L32(base, r3.u32 + 12), end = L32(base, r3.u32 + 16), cap = L32(base, r3.u32 + 20);
+    if (uint32_t(registered) >= room || !begin || end < begin || cap < end || cap - end < 44) {
+      REXLOG_WARN("[imported characters] {} not registered: no room in the archive manager ({} of {} archives, {} "
+                  "added for ours)",
+                  archive, begin && end >= begin ? (end - begin) / 44 : 0,
+                  begin && cap >= begin ? (cap - begin) / 44 : 0,
+                  room);
+      continue;
+    }
     const uint32_t path = kernel->memory()->SystemHeapAlloc(uint32_t(archive.size() + 1));
     if (!path) {
       REXLOG_WARN("[imported characters] no guest memory for the path: {} not registered", archive);
@@ -975,6 +992,21 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
     REXLOG_WARN("[imported characters] register_initial_character_profiles not changed: our {} characters not listed",
                 profiles.size());
   }
+}
+
+// [[midasm_hook]] 0x82509044 (hooks/imported_characters.toml; sub_82508FC0, the script function that makes the archive
+// manager, at bl 0x825087C8): r4 = the archives it makes room for (its first parameter, 4 by default; the reserve,
+// sub_825087C8, sizes only the archives' vector by it, 44 bytes each, and the vector never grows afterwards). The
+// game had 1 registered when cas_pieces came; ours get records of their own on top of the game's 4.
+void GHWoRImportedArchiveRoomHook(PPCRegister& r4) {
+  if (!REXCVAR_GET(ghwor_imported_characters)) {
+    return;
+  }
+  constexpr uint32_t kOurs = uint32_t(std::size(kOurArchives));
+  REXLOG_INFO("[imported characters] the archive manager made for {} archives: the game's {} and {} of ours",
+              r4.u32 + kOurs, r4.u32, kOurs);
+  r4.u64 = r4.u32 + kOurs;
+  g_archive_room.store(kOurs, std::memory_order_relaxed);
 }
 
 // [[midasm_hook]] 0x821CDD18 (hooks/imported_characters.toml; CharacterProfileInitGlobalTags, sub_821CDC18, at mr
