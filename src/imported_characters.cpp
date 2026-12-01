@@ -139,11 +139,16 @@ uint32_t g_pending_checksum_offset = 0;
 //                  Bone_Guitar_Body / Bone_Guitar_Fret_Pos bind positions minus GH_Drummer_Male's, z negated, the
 //                  rule of the game's own <Who>_Drumstick_Offset); without them the like body's are used
 //   game, group, variant  where the menus list it (read later; the rocker menu by game, local_docs/87)
+//   cloth          the model whose .clt (an archive file, the path + ".clt") moves its hair and clothes
+//                  (local_docs/93); cloth_coll_skeleton the capsule list they collide with (cloth_coll_data_male),
+//                  cloth_coll_bones the bones of it each piece takes,
+//                  "Control_Hair:Bone_Head,Bone_Neck;Control_Torso:Bone_Chest" (12 at most a piece). Without them the
+//                  character has no cloth.
 //
-// Each becomes an entry of CAS_Full_Body (the like profile's full body cloned, its cloth left out, desc_id / mesh /
-// skeleton_id / body_skeleton / body_skeleton2 ours) and a profile in one of our arrays imported_profiles_1 .. 8 (the
-// like profile cloned: name and fullname ours, its appearance's CAS_Full_Body ours, its `locked` field left out). Our
-// version of register_initial_character_profiles registers those as the game does its empty
+// Each becomes an entry of CAS_Full_Body (the like profile's full body cloned, its cloth ours or left out, desc_id /
+// mesh / skeleton_id / body_skeleton / body_skeleton2 ours) and a profile in one of our arrays imported_profiles_1 .. 8
+// (the like profile cloned: name and fullname ours, its appearance's CAS_Full_Body ours, its `locked` field left
+// out). Our version of register_initial_character_profiles registers those as the game does its empty
 // Preset_Musician_Profiles_Locked, constant and locked: shown unless a profile has a `locked` field
 // (is_profile_unlocked), and nothing of it goes into the save.
 //
@@ -460,25 +465,66 @@ bool AppendToArray(uint8_t* base, Arena& arena, uint32_t array, const std::vecto
   return true;
 }
 
-// An array global of structs: the header (+0 00 01 TT 00, +4 the count, +8 the one element or the list).
-uint32_t MakeStructArray(uint8_t* base, Arena& arena, const std::vector<uint32_t>& structs, uint32_t empty_word) {
+// An array: the header (+0 00 01 TT 00, +4 the count, +8 the one element or the list) of elements of one type.
+uint32_t MakeArray(uint8_t* base, Arena& arena, uint8_t type, const std::vector<uint32_t>& elements,
+                   uint32_t empty_word) {
   const uint32_t header = arena.Alloc(12);
   if (!header) return 0;
-  if (structs.empty()) {
+  if (elements.empty()) {
     S32(base, header, empty_word);
     return header;
   }
-  S32(base, header, 0x00010000 | (uint32_t(kTypeStruct) << 8));
-  S32(base, header + 4, uint32_t(structs.size()));
-  if (structs.size() == 1) {
-    S32(base, header + 8, structs[0]);
+  S32(base, header, 0x00010000 | (uint32_t(type) << 8));
+  S32(base, header + 4, uint32_t(elements.size()));
+  if (elements.size() == 1) {
+    S32(base, header + 8, elements[0]);
     return header;
   }
-  const uint32_t list = arena.Alloc(4 * uint32_t(structs.size()));
+  const uint32_t list = arena.Alloc(4 * uint32_t(elements.size()));
   if (!list) return 0;
-  for (size_t i = 0; i < structs.size(); ++i) S32(base, list + 4 * uint32_t(i), structs[i]);
+  for (size_t i = 0; i < elements.size(); ++i) S32(base, list + 4 * uint32_t(i), elements[i]);
   S32(base, header + 8, list);
   return header;
+}
+uint32_t MakeStructArray(uint8_t* base, Arena& arena, const std::vector<uint32_t>& structs, uint32_t empty_word) {
+  return MakeArray(base, arena, kTypeStruct, structs, empty_word);
+}
+
+// cloth_coll_bones from "Control_Hair:Bone_Head,Bone_Neck;Control_Torso:Bone_Chest": [[the controls], [the first
+// control's bones], ...] (the game's form, e.g. Lars_1's [[Control_Hair, Control_Leg], [Bone_Head, ...], [...]]).
+// 0 when the text holds no control with bones.
+uint32_t MakeClothBones(uint8_t* base, Arena& arena, const std::string& text, const std::string& id) {
+  std::vector<uint32_t> controls, lists;
+  for (size_t a = 0; a <= text.size();) {
+    size_t b = text.find(';', a);
+    if (b == std::string::npos) b = text.size();
+    const std::string group = text.substr(a, b - a);
+    a = b + 1;
+    const size_t colon = group.find(':');
+    if (colon == std::string::npos || colon == 0) continue;
+    std::vector<uint32_t> bones;
+    for (size_t c = colon + 1; c <= group.size();) {
+      size_t d = group.find(',', c);
+      if (d == std::string::npos) d = group.size();
+      if (d > c) bones.push_back(QbKey(group.substr(c, d - c)));
+      c = d + 1;
+    }
+    if (bones.size() > 12) {   // a piece's collision list holds 12 (sub_82459508's 0x40 records, local_docs/90)
+      REXLOG_WARN("[imported characters] '{}': {} collision bones for {}, the first 12 kept", id, bones.size(),
+                  group.substr(0, colon));
+      bones.resize(12);
+    }
+    if (bones.empty()) continue;
+    const uint32_t list = MakeArray(base, arena, kTypeName, bones, 0);
+    if (!list) return 0;
+    controls.push_back(QbKey(group.substr(0, colon)));
+    lists.push_back(list);
+  }
+  if (controls.empty()) return 0;
+  const uint32_t first = MakeArray(base, arena, kTypeName, controls, 0);
+  if (!first) return 0;
+  lists.insert(lists.begin(), first);
+  return MakeArray(base, arena, kTypeArray, lists, 0);
 }
 
 // Our profiles' arrays, imported_profiles_1 .. 8, 64 profiles each at most: one CharacterProfileRegister copies at
@@ -510,6 +556,7 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
   const uint32_t k_name = QbKey("name"), k_fullname = QbKey("fullname"), k_appearance = QbKey("appearance");
   const uint32_t k_full = QbKey("CAS_Full_Body"), k_desc = QbKey("desc_id");
   std::vector<uint32_t> new_bodies, new_profiles, new_names;
+  int cloth_count = 0;
   std::vector<std::pair<uint32_t, uint32_t>> new_default_anims;
   for (const Character& ch : characters) {
     const std::string id = ch.Get("id"), like = ch.Get("like");
@@ -537,13 +584,26 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
                   kProfileArrays * kProfilesPerArray);
       break;
     }
-    const uint32_t body = CloneStruct(
-        base, arena, like_body, {QbKey("cloth"), QbKey("cloth_coll_skeleton"), QbKey("cloth_coll_bones")},
-        {{k_desc, kTypeName, QbKey(id)},
-         {QbKey("mesh"), kTypeName, QbKey(ch.Get("mesh"))},
-         {QbKey("skeleton_id"), kTypeName, QbKey(ch.Get("skeleton_id"))},
-         {QbKey("body_skeleton"), kTypeName, QbKey(ch.Get("body_skeleton"))},
-         {QbKey("body_skeleton2"), kTypeName, QbKey(ch.Get("body_skeleton2"))}});
+    // Its cloth (the definition's, a .clt of its own) or none: the like body's would wrap meshes it does not have.
+    std::vector<uint32_t> drop = {QbKey("cloth"), QbKey("cloth_coll_skeleton"), QbKey("cloth_coll_bones")};
+    std::vector<Override> set = {{k_desc, kTypeName, QbKey(id)},
+                                 {QbKey("mesh"), kTypeName, QbKey(ch.Get("mesh"))},
+                                 {QbKey("skeleton_id"), kTypeName, QbKey(ch.Get("skeleton_id"))},
+                                 {QbKey("body_skeleton"), kTypeName, QbKey(ch.Get("body_skeleton"))},
+                                 {QbKey("body_skeleton2"), kTypeName, QbKey(ch.Get("body_skeleton2"))}};
+    if (!ch.Get("cloth").empty() && !ch.Get("cloth_coll_skeleton").empty()) {
+      const uint32_t bones = MakeClothBones(base, arena, ch.Get("cloth_coll_bones"), id);
+      if (bones) {
+        drop.clear();
+        set.push_back({QbKey("cloth"), kTypeName, QbKey(ch.Get("cloth"))});
+        set.push_back({QbKey("cloth_coll_skeleton"), kTypeName, QbKey(ch.Get("cloth_coll_skeleton"))});
+        set.push_back({QbKey("cloth_coll_bones"), kTypeArray, bones});
+        ++cloth_count;
+      } else {
+        REXLOG_WARN("[imported characters] '{}': its cloth_coll_bones names no control with bones: no cloth", id);
+      }
+    }
+    const uint32_t body = CloneStruct(base, arena, like_body, drop, set);
     const uint32_t full = arena.Alloc(8 + 16);   // {desc_id = id}
     if (full) {
       S32(base, full, 0x00000100);
@@ -588,6 +648,9 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
     return 0;
   }
   profiles_out = new_profiles;
+  if (cloth_count) {
+    REXLOG_INFO("[imported characters] {} of them with cloth of their own (a .clt, local_docs/93)", cloth_count);
+  }
   // What CharacterProfileInitGlobalTags adds for each of them to the save's checksum, taken out by
   // GHWoRImportedChecksumHook once our registration script is known to be loaded (GHWoRImportedArchiveHook).
   uint32_t offset = 0;
