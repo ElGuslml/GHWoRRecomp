@@ -35,6 +35,9 @@
 #include <string_view>
 #include <vector>
 
+#include "imported_scripts.h"
+#include "qb_script.h"
+
 REXCVAR_DEFINE_BOOL(ghwor_imported_characters, true, "GHWoR",
                     "Load the characters the launcher imported from other Guitar Hero games (the archive "
                     "pak\\archive\\cas_imported.pak, registered before the game's cas_pieces). false = not loaded");
@@ -587,11 +590,15 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
 
 // --- our scripts ---------------------------------------------------------------------------------------------------
 //
-// pak\archive\cas_imported.qbc, written by our QB compiler (local_docs/88): "QBC1", a count, then for each script its
-// name's key, its contents checksum, its size and its bytecode (padded to 4), little-endian. A script's global node
-// holds at +12 a pointer to [contents checksum, uncompressed size, compressed size, data], the game's own in qb.pab
-// (a size equal to the other: stored as it is, as 947 of the game's scripts are); ours is pointed to the same way,
-// before any of them runs, or a new node when the game has no script of that name.
+// src/imported_scripts.cpp: four of the game's scripts changed (from their bytecode as qb.pab put it in memory) and
+// ours, compiled from their text in the executable by our QB compiler (src/qb_script.cpp, local_docs/88). A script's
+// global node holds at +12 a pointer to [contents checksum, uncompressed size, compressed size, data], the game's own
+// in qb.pab (a size equal to the other: stored as it is, as 947 of the game's scripts are); ours is pointed to the
+// same way, before any of them runs, or a new node when the game has no script of that name.
+//
+// For trying scripts without building the game: pak\archive\cas_imported.qbc (the Python compiler's qbc.py in
+// local_docs/evidence/88_qb_compiler: "QBC1", a count, then for each script its name's key, its contents checksum, its
+// size and its bytecode padded to 4, little-endian) replaces any of them by name, or adds one.
 constexpr char kScriptsFile[] = "game:\\data\\pak\\archive\\cas_imported.qbc";
 
 uint32_t LE32(const std::string& s, size_t at) {
@@ -753,40 +760,108 @@ bool SetRockerMenu(uint8_t* base, rex::memory::Memory* memory, const std::vector
          SetGlobal(base, arena, QbKey("imported_character_ids"), kTypeStruct, ids.address());
 }
 
-// Our compiled scripts into the game's globals: the count put in, -1 for a damaged file; `loaded` gets their keys.
-int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory::Memory* memory,
-                std::vector<uint32_t>& loaded) {
-  const std::string data = ReadGameFile(fs, kScriptsFile, 16u << 20);
-  if (data.empty()) return 0;
-  if (data.size() < 8 || data.compare(0, 4, "QBC1") != 0) return -1;
+// A game script's body as qb.pab put it in memory (decompressed); false with `error` when there is none.
+bool GameScriptBody(const uint8_t* base, uint32_t key, std::vector<uint8_t>& body, std::string& error) {
+  const uint32_t node = GlobalNode(base, key);
+  if (!node || base[node + 2] != kTypeScript) {
+    error = "the game has no script of that name";
+    return false;
+  }
+  const uint32_t blob = L32(base, node + 12);
+  const uint32_t usize = blob ? L32(base, blob + 4) : 0, csize = blob ? L32(base, blob + 8) : 0;
+  if (!blob || usize == 0 || usize > (1u << 20) || csize > usize) {
+    error = "its block is not qb.pab's";
+    return false;
+  }
+  const std::span<const uint8_t> data(base + blob + 12, csize);
+  body = csize < usize ? qb::Lzss(data, usize) : std::vector<uint8_t>(data.begin(), data.end());
+  if (body.size() != usize) {
+    error = "its body not decompressed";
+    return false;
+  }
+  return true;
+}
+
+// The scripts of a cas_imported.qbc (above) into `scripts`, replacing ours by name; false for a damaged file.
+bool ReadScriptsFile(const std::string& data, std::vector<qb::Script>& scripts, int& replaced, int& added) {
+  if (data.size() < 8 || data.compare(0, 4, "QBC1") != 0) return false;
   const uint32_t count = LE32(data, 4);
-  uint32_t need = 0;
+  std::vector<qb::Script> file;
   size_t at = 8;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t size = LE32(data, at + 8);
-    if (at + 12 + size > data.size() || size > (1u << 20)) return -1;
-    need += 12 + ((size + 3) & ~3u) + 20;
+    if (at + 12 + size > data.size() || size > (1u << 20)) return false;
+    qb::Script s;
+    s.key = LE32(data, at);
+    s.checksum = LE32(data, at + 4);
+    s.body.assign(data.begin() + at + 12, data.begin() + at + 12 + size);
+    file.push_back(std::move(s));
     at += 12 + ((size + 3) & ~3u);
   }
-  const uint32_t block = memory->SystemHeapAlloc(need);
-  if (!block) return -1;
+  for (qb::Script& s : file) {
+    auto it = std::find_if(scripts.begin(), scripts.end(), [&](const qb::Script& o) { return o.key == s.key; });
+    if (it != scripts.end()) {
+      s.name = it->name;
+      *it = std::move(s);
+      ++replaced;
+    } else {
+      scripts.push_back(std::move(s));
+      ++added;
+    }
+  }
+  return true;
+}
+
+// Our scripts into the game's globals: the count put in; `loaded` gets their keys.
+int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory::Memory* memory,
+                std::vector<uint32_t>& loaded) {
+  std::vector<qb::Script> scripts;
+  std::string error;
+  for (std::string_view name : imported_scripts::PatchedScripts()) {
+    std::vector<uint8_t> body;
+    qb::Script s;
+    if (!GameScriptBody(base, qb::Key(name), body, error) || !imported_scripts::Patch(name, body, s, &error)) {
+      REXLOG_WARN("[imported characters] the game's {} left as it is: {}", name, error);
+      continue;
+    }
+    scripts.push_back(std::move(s));
+  }
+  const size_t changed = scripts.size();
+  if (!imported_scripts::CompileOwn(scripts, &error)) {
+    REXLOG_WARN("[imported characters] our scripts not compiled: {}", error);
+  }
+  REXLOG_INFO("[imported characters] {} of the game's scripts changed, {} of ours compiled", changed,
+              scripts.size() - changed);
+  const std::string data = ReadGameFile(fs, kScriptsFile, 16u << 20);
+  if (!data.empty()) {
+    int replaced = 0, added = 0;
+    if (ReadScriptsFile(data, scripts, replaced, added)) {
+      REXLOG_INFO("[imported characters] {}: {} scripts replaced, {} added", kScriptsFile, replaced, added);
+    } else {
+      REXLOG_WARN("[imported characters] {} damaged: not read", kScriptsFile);
+    }
+  }
+  uint32_t need = 0;
+  for (const qb::Script& s : scripts) need += 12 + ((uint32_t(s.body.size()) + 3) & ~3u) + 20;
+  const uint32_t block = need ? memory->SystemHeapAlloc(need) : 0;
+  if (!block) return 0;
   Arena arena(base, block, need);
   int put = 0;
-  at = 8;
-  for (uint32_t i = 0; i < count; ++i) {
-    const uint32_t key = LE32(data, at), checksum = LE32(data, at + 4), size = LE32(data, at + 8);
+  for (const qb::Script& s : scripts) {
+    const uint32_t size = uint32_t(s.body.size());
     const uint32_t blob = arena.Alloc(12 + size);
-    S32(base, blob, checksum);
+    if (!blob) break;
+    S32(base, blob, s.checksum);
     S32(base, blob + 4, size);
     S32(base, blob + 8, size);
-    std::memcpy(base + blob + 12, data.data() + at + 12, size);
-    if (SetGlobal(base, arena, key, kTypeScript, blob)) {
+    std::memcpy(base + blob + 12, s.body.data(), size);
+    if (SetGlobal(base, arena, s.key, kTypeScript, blob)) {
       ++put;
-      loaded.push_back(key);
+      loaded.push_back(s.key);
     } else {
-      REXLOG_WARN("[imported characters] script {:08X} left out: a global of another type has its name", key);
+      REXLOG_WARN("[imported characters] script {:08X} ({}) left out: a global of another type has its name", s.key,
+                  s.name);
     }
-    at += 12 + ((size + 3) & ~3u);
   }
   return put;
 }
@@ -847,20 +922,16 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
   }
   std::vector<uint32_t> loaded;
   const int scripts = LoadScripts(fs, base, kernel->memory(), loaded);
-  if (scripts < 0) {
-    REXLOG_WARN("[imported characters] {} damaged: our scripts not loaded", kScriptsFile);
-  } else if (scripts > 0) {
-    REXLOG_INFO("[imported characters] {} scripts of ours loaded, {} skeleton aliases, {} drum stick offsets",
-                scripts, aliases.size(),
-                std::count_if(aliases.begin(), aliases.end(), [](const ScriptAlias& a) { return a.has_sticks; }));
-  }
+  REXLOG_INFO("[imported characters] {} scripts of ours loaded, {} skeleton aliases, {} drum stick offsets", scripts,
+              aliases.size(),
+              std::count_if(aliases.begin(), aliases.end(), [](const ScriptAlias& a) { return a.has_sticks; }));
   // Our profiles are registered by our register_initial_character_profiles only: without it nothing of theirs goes
   // into the save's checksum, so nothing is taken out of it either.
   if (std::find(loaded.begin(), loaded.end(), kRegisterProfilesScript) != loaded.end()) {
     g_checksum_offset.store(g_pending_checksum_offset, std::memory_order_release);
   } else if (!profiles.empty()) {
-    REXLOG_WARN("[imported characters] {} has no register_initial_character_profiles: our {} characters not listed",
-                kScriptsFile, profiles.size());
+    REXLOG_WARN("[imported characters] register_initial_character_profiles not changed: our {} characters not listed",
+                profiles.size());
   }
 }
 

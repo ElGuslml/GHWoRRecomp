@@ -73,6 +73,7 @@ set(GHWOR_SOURCES
     src/gameplay.cpp
     src/highway_images.cpp
     src/imported_characters.cpp
+    src/imported_scripts.cpp
     src/intro.cpp
     src/keyboard.cpp
     src/lighting_job.cpp
@@ -85,6 +86,7 @@ set(GHWOR_SOURCES
     src/online_text.cpp
     src/options.cpp
     src/players.cpp
+    src/qb_script.cpp
     src/quit_prompt.cpp
     src/screen_fx.cpp
     src/script_globals.cpp

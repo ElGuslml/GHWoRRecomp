@@ -1,0 +1,26 @@
+// The scripts the imported characters need (local_docs/87, 88): four of the game's own, changed at the start from the
+// game's bytecode as it is in memory (our lines put in at lines of its text we look for), and our own, compiled from
+// their text in the executable. Nothing of the game's scripts is in the executable: only our lines and where they go.
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "qb_script.h"
+
+namespace imported_scripts {
+
+// The names of the game's scripts we change.
+std::vector<std::string_view> PatchedScripts();
+
+// The game's script `name` (its body as qb.pab holds it) with our lines in `out`; false with `error` when its text is
+// not the one we know (a line we look for missing) or it does not compile.
+bool Patch(std::string_view name, std::span<const uint8_t> body, qb::Script& out, std::string* error = nullptr);
+
+// Our own scripts ("Elige un rockero" by game and its helpers), appended to `out`.
+bool CompileOwn(std::vector<qb::Script>& out, std::string* error = nullptr);
+
+}  // namespace imported_scripts
