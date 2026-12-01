@@ -26,6 +26,7 @@
 #include <rex/filesystem.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -45,6 +47,17 @@
 REXCVAR_DEFINE_BOOL(ghwor_imported_characters, true, "GHWoR",
                     "Load the characters the launcher imported from other Guitar Hero games (the archive "
                     "pak\\archive\\cas_imported.pak, registered before the game's cas_pieces). false = not loaded");
+
+REXCVAR_DEFINE_STRING(ghwor_auto_assign_characters, "all", "GHWoR",
+                      "Who gets a song's band (imported_band_look_<game> not off; the definitions' [song] blocks, "
+                      "Quickplay+ off the network): all = every part, the players' too; bots = only the parts no one "
+                      "plays; off = no part. Their own characters come back after the song (nothing stored); the "
+                      "song's guitarist plays its instrument");
+
+REXCVAR_DEFINE_STRING(imported_band_look_ghvh, "off", "GHWoR",
+                      "GH Van Halen's band in its songs (the launcher's Mods > Characters): off, the players' own "
+                      "characters; normal, the band's looks of the game's own songs; alternate, its young (retro) "
+                      "looks, GH Van Halen's alternate band");
 
 REXCVAR_DEFINE_STRING(imported_characters_off, "", "GHWoR",
                       "The imported characters left out of the game (the launcher's Mods > Characters): their ids in "
@@ -241,7 +254,8 @@ void ReadDefinitions(rex::filesystem::VirtualFileSystem* fs, const std::string& 
     if (line.empty() || line[0] == '#') continue;
     if (line.front() == '[') {
       const std::string section = line.size() > 2 && line.back() == ']' ? line.substr(1, line.size() - 2) : "";
-      in_block = section == "character" || section == "instrument" || section == "instrument_preset";
+      in_block = section == "character" || section == "instrument" || section == "instrument_preset" ||
+                 section == "song";
       if (in_block) out.push_back({section, {}});
       continue;
     }
@@ -309,6 +323,7 @@ constexpr uint8_t kTypeFloat = 2;
 struct MenuEntry {
   uint32_t id = 0;
   std::string name, game, group, group_name, variant;
+  bool hidden = false;   // a song's variant (body=): a profile of its own, in no menu
 };
 
 // An imported character's data for our scripts (SetScriptData).
@@ -855,14 +870,16 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
         REXLOG_WARN("[imported characters] '{}': its cloth_coll_bones names no control with bones: no cloth", id);
       }
     }
-    const uint32_t body = CloneStruct(base, arena, like_body, drop, set);
+    // A song's variant (body=, SongVariants): the base look's full body, no entry of its own.
+    const std::string body_of = ch.Get("body");
+    const uint32_t body = body_of.empty() ? CloneStruct(base, arena, like_body, drop, set) : 0;
     const uint32_t full = arena.Alloc(8 + 16);   // {desc_id = id}
     if (full) {
       S32(base, full, 0x00000100);
       S32(base, full + 4, full + 8);
       S32(base, full + 8, 0x00010000 | (uint32_t(kTypeName) << 8));
       S32(base, full + 12, k_desc);
-      S32(base, full + 16, QbKey(id));
+      S32(base, full + 16, QbKey(body_of.empty() ? id : body_of));
     }
     // Its own guitar and bass (guitar= / bass=, presets in the game): the like profile's parts of that instrument
     // replaced by the preset's, its Misc none (as the game's presets and profiles have it).
@@ -901,16 +918,20 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
                                          {{k_name, kTypeName, QbKey(id)},
                                           {k_fullname, kTypeWideString, name},
                                           {k_appearance, kTypeStruct, appearance}});
-    if (arena.failed() || !body || !appearance || !profile) {
+    if (arena.failed() || (!body && body_of.empty()) || !appearance || !profile) {
       REXLOG_WARN("[imported characters] '{}' left out: no guest memory", id);
       break;
     }
-    new_bodies.push_back(body);
+    if (body) new_bodies.push_back(body);
     new_profiles.push_back(profile);
     menu_out.push_back({QbKey(id), ch.Get("name").empty() ? id : ch.Get("name"),
                         ch.Get("game").empty() ? "other" : ch.Get("game"), ch.Get("group").empty() ? id : ch.Get("group"),
-                        ch.Get("group_name"), ch.Get("variant")});
+                        ch.Get("group_name"), ch.Get("variant"), !body_of.empty()});
     new_names.push_back(QbKey(id));
+    if (!body_of.empty()) {
+      REXLOG_INFO("[imported characters] '{}': {} with another guitar{}, for a song's band", id, body_of, instruments);
+      continue;
+    }
     const uint32_t like_skeleton_c = Component(base, like_body, QbKey("skeleton_id"));
     if (like_skeleton_c && !ch.Get("skeleton_id").empty()) {
       new_default_anims.emplace_back(QbKey(ch.Get("skeleton_id") + "_default"),
@@ -1020,8 +1041,201 @@ constexpr std::pair<const char*, const char*> kGames[] = {
 //                           [{id, text}]}]}]} (texts wide, as the game's fullnames are; first = the first variant's
 //                           profile, for the preview)
 //   imported_character_ids  {<profile> = 1, ...}: the GH WoR list leaves them out
-bool SetRockerMenu(uint8_t* base, rex::memory::Memory* memory, const std::vector<MenuEntry>& entries) {
-  const uint32_t size = 4096 + 512 * uint32_t(entries.size());
+// --- the songs' bands ------------------------------------------------------------------------------------------------
+//
+// "Auto-assign characters to their songs" (ghwor_auto_assign_characters, local_docs/94 section 5): [song] blocks name
+// a song by its title's and artist's localized-string keys (title_key, artist_key, hex; the same in the community's
+// export of the songs as in their game) and its band (guitarist, bassist, drummer, vocalist: character ids), and
+// guitarist_instrument the guitar preset its guitarist plays in it. A guitarist whose song guitar is not his own gets a
+// hidden variant of his look with it (SongVariants: a profile of its own, his full body, in no menu), so the game
+// builds the song's band as any profiles, nothing changed at run time. A game's songs get their band only when its
+// option (imported_band_look_<game>, the launcher's Mods > Characters) is not off, in the look it names (the
+// definitions' look=: the band's own, its alternate or its zombie band). Our scripts' data (imported_band_apply,
+// src/imported_scripts.cpp):
+//   imported_auto_assign   off, bots or all (ghwor_auto_assign_characters)
+//   imported_song_bands    [{title, artist (localized strings), guitarist, bassist, drummer, vocalist (a profile the
+//                          game has, or none)}]: a member switched off is another look of the same character when one
+//                          is on
+//   imported_band_saved    the players' own characters while a band plays (imported_band_restore)
+constexpr uint8_t kTypeLocalString = 0x1C;
+constexpr const char* kPositions[] = {"guitarist", "bassist", "drummer", "vocalist"};
+
+// The look a game's songs give their band (imported_band_look_<game>, as the definitions' look= name them): the band's
+// own (1), its alternate (2: GH Van Halen's young, retro band, as its "alternate band"; GH Metallica's), its zombie
+// band (GH Metallica's); "" when off (the players' own characters). A game without the option: off.
+std::string ChosenLook(const std::string& game) {
+  std::string choice = "off";
+  if (game == "ghvh") choice = LowerText(REXCVAR_GET(imported_band_look_ghvh));
+  if (choice == "normal") return "1";
+  if (choice == "alternate") return "2";
+  if (choice == "zombie") return "zombie";
+  return "";
+}
+
+// A definition by its id (switched off or not); nullptr when none.
+const Character* Definition(const std::vector<Character>& definitions, const std::string& id) {
+  if (id.empty()) return nullptr;
+  for (const Character& d : definitions) {
+    if (LowerText(d.Get("id")) == LowerText(id)) return &d;
+  }
+  return nullptr;
+}
+
+// The look that plays `id` in a song: itself when the game has it, else the first other look of the same character
+// (game and group, from every definition, switched off or not); nullptr when none.
+const Character* SongLook(const std::vector<Character>& present, const std::vector<Character>& definitions,
+                          const std::string& id) {
+  if (id.empty()) return nullptr;
+  for (const Character& c : present) {
+    if (LowerText(c.Get("id")) == LowerText(id) && c.Get("body").empty()) return &c;
+  }
+  for (const Character& d : definitions) {
+    if (LowerText(d.Get("id")) != LowerText(id)) continue;
+    const std::string group = d.Get("group").empty() ? id : d.Get("group");
+    for (const Character& c : present) {
+      if (c.Get("body").empty() && c.Get("game") == d.Get("game") &&
+          (c.Get("group").empty() ? c.Get("id") : c.Get("group")) == group) {
+        return &c;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// The look of `id`'s character (its game and group) whose look= is `look`, when the game has it; nullptr otherwise.
+const Character* LookOf(const std::vector<Character>& present, const std::vector<Character>& definitions,
+                        const std::string& id, const std::string& look) {
+  const Character* d = Definition(definitions, id);
+  if (!d || d->Get("group").empty()) return nullptr;
+  for (const Character& c : present) {
+    if (c.Get("body").empty() && c.Get("game") == d->Get("game") && c.Get("group") == d->Get("group") &&
+        c.Get("look") == look) {
+      return &c;
+    }
+  }
+  return nullptr;
+}
+
+// A song's band (kPositions' looks, nullptr where the game has none) in the look its game's option names: each
+// member in that look where the game has it, else as SongLook gives him (a pack without look= gives the members as
+// the song names them). None while the option is off.
+using SongBand = std::array<const Character*, 4>;
+std::optional<SongBand> SongBandOf(const Character& song, const std::vector<Character>& present,
+                                   const std::vector<Character>& definitions) {
+  std::string game;
+  for (const char* position : kPositions) {
+    if (const Character* d = Definition(definitions, song.Get(position))) {
+      game = d->Get("game");
+      break;
+    }
+  }
+  const std::string look = ChosenLook(game);
+  if (look.empty()) return std::nullopt;
+  SongBand band{};
+  for (size_t i = 0; i < band.size(); ++i) {
+    const std::string id = song.Get(kPositions[i]);
+    const Character* c = LookOf(present, definitions, id, look);
+    band[i] = c ? c : SongLook(present, definitions, id);
+  }
+  return band;
+}
+
+// The variants the songs need (their guitarist in the song's band), appended to `characters` (before AddCharacters):
+// (look id, preset) in lower case -> the variant's id.
+std::map<std::pair<std::string, std::string>, std::string> SongVariants(
+    std::vector<Character>& characters, const std::vector<Character>& definitions, const std::vector<Character>& songs,
+    const std::map<std::string, InstrumentPreset>& presets) {
+  std::map<std::pair<std::string, std::string>, std::string> variants;
+  std::vector<Character> add;
+  for (const Character& song : songs) {
+    const std::string preset = song.Get("guitarist_instrument");
+    auto p = presets.find(LowerText(preset));
+    if (p == presets.end() || p->second.bass) continue;
+    const std::optional<SongBand> band = SongBandOf(song, characters, definitions);
+    const Character* look = band ? (*band)[0] : nullptr;
+    if (!look || LowerText(look->Get("guitar")) == LowerText(preset)) continue;
+    const std::pair<std::string, std::string> key{LowerText(look->Get("id")), LowerText(preset)};
+    if (variants.count(key)) continue;
+    Character v = *look;
+    v.fields["id"] = look->Get("id") + "__" + preset;
+    v.fields["guitar"] = preset;
+    v.fields["body"] = look->Get("id");
+    v.fields.erase("cloth");   // the base look's full body (and cloth) serves
+    variants[key] = v.Get("id");
+    add.push_back(std::move(v));
+  }
+  characters.insert(characters.end(), add.begin(), add.end());
+  return variants;
+}
+
+bool SetSongBands(uint8_t* base, rex::memory::Memory* memory, const std::vector<Character>& songs,
+                  const std::vector<Character>& present, const std::vector<Character>& definitions,
+                  const std::vector<MenuEntry>& added,
+                  const std::map<std::pair<std::string, std::string>, std::string>& variants) {
+  const uint32_t size = 4096 + 256 * uint32_t(songs.size());
+  const uint32_t block = memory->SystemHeapAlloc(size);
+  if (!block) return false;
+  Arena arena(base, block, size);
+  const uint32_t locked = GlobalArray(base, "Preset_Musician_Profiles_Locked");
+  const uint32_t empty_word = locked && L32(base, locked + 4) == 0 ? L32(base, locked) : 0x00010000;
+  const uint32_t none = QbKey("none");
+  auto in_game = [&](const std::string& id) {
+    return std::any_of(added.begin(), added.end(), [&](const MenuEntry& e) { return e.id == QbKey(id); });
+  };
+  std::vector<uint32_t> entries;
+  int with_guitar = 0;
+  for (const Character& song : songs) {
+    const uint32_t title = uint32_t(std::strtoul(song.Get("title_key").c_str(), nullptr, 16));
+    const uint32_t artist = uint32_t(std::strtoul(song.Get("artist_key").c_str(), nullptr, 16));
+    if (!title || !artist) {
+      REXLOG_WARN("[imported characters] the song '{}' left out: no title_key or artist_key", song.Get("source_song"));
+      continue;
+    }
+    const std::optional<SongBand> band = SongBandOf(song, present, definitions);
+    if (!band) continue;   // its game's band switched off
+    StructBuilder e(base, arena);
+    e.Add(QbKey("title"), kTypeLocalString, title);
+    e.Add(QbKey("artist"), kTypeLocalString, artist);
+    int members = 0;
+    for (size_t i = 0; i < band->size(); ++i) {
+      const Character* look = (*band)[i];
+      std::string id = look ? look->Get("id") : "";
+      if (look && i == 0) {
+        auto v = variants.find({LowerText(id), LowerText(song.Get("guitarist_instrument"))});
+        if (v != variants.end() && in_game(v->second)) {
+          id = v->second;
+          ++with_guitar;
+        }
+      }
+      const bool ok = !id.empty() && in_game(id);
+      e.Add(QbKey(kPositions[i]), kTypeName, ok ? QbKey(id) : none);
+      members += ok ? 1 : 0;
+    }
+    if (members) entries.push_back(e.address());
+  }
+  std::string mode = LowerText(REXCVAR_GET(ghwor_auto_assign_characters));
+  if (mode != "bots" && mode != "off") mode = "all";
+  StructBuilder saved(base, arena);
+  const bool ok = !arena.failed() &&
+                  SetGlobal(base, arena, QbKey("imported_song_bands"), kTypeArray,
+                            MakeStructArray(base, arena, entries, empty_word)) &&
+                  SetGlobal(base, arena, QbKey("imported_band_saved"), kTypeStruct, saved.address()) &&
+                  SetGlobal(base, arena, QbKey("imported_auto_assign"), kTypeName, QbKey(mode));
+  if (ok && !songs.empty()) {
+    REXLOG_INFO("[imported characters] {} of {} songs with a band of imported characters ({} with their guitarist's "
+                "song guitar, {} variants); GH Van Halen's band {}, for {}",
+                entries.size(), songs.size(), with_guitar, variants.size(), REXCVAR_GET(imported_band_look_ghvh),
+                mode);
+  }
+  return ok;
+}
+
+bool SetRockerMenu(uint8_t* base, rex::memory::Memory* memory, const std::vector<MenuEntry>& all_entries) {
+  std::vector<MenuEntry> entries;   // the hidden ones (songs' variants) are only in imported_character_ids
+  for (const MenuEntry& e : all_entries) {
+    if (!e.hidden) entries.push_back(e);
+  }
+  const uint32_t size = 4096 + 512 * uint32_t(all_entries.size());
   const uint32_t block = memory->SystemHeapAlloc(size);
   if (!block) return false;
   Arena arena(base, block, size);
@@ -1042,6 +1256,9 @@ bool SetRockerMenu(uint8_t* base, rex::memory::Memory* memory, const std::vector
   }
   std::vector<uint32_t> game_structs;
   StructBuilder ids(base, arena);
+  for (const MenuEntry& e : all_entries) {
+    if (e.hidden) ids.Add(e.id, kTypeInteger, 1);
+  }
   for (const std::string& game : games) {
     std::vector<std::string> groups;
     for (const MenuEntry& e : entries) {
@@ -1266,12 +1483,14 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
     return;
   }
   // The instruments and their presets (any pack's), apart from the characters.
-  std::vector<Character> instrument_parts, instrument_presets;
+  std::vector<Character> instrument_parts, instrument_presets, songs;
   for (const Character& c : characters) {
     if (c.section == "instrument") instrument_parts.push_back(c);
     if (c.section == "instrument_preset") instrument_presets.push_back(c);
+    if (c.section == "song") songs.push_back(c);
   }
   std::erase_if(characters, [](const Character& c) { return c.section != "character"; });
+  const std::vector<Character> definitions = characters;   // before the switched-off ones leave
   const std::map<std::string, InstrumentPreset> presets =
       AddInstruments(base, kernel->memory(), instrument_parts, instrument_presets);
   // The characters the player switched off in the launcher (imported_characters_off): not added at all.
@@ -1293,6 +1512,8 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
                   before - characters.size());
     }
   }
+  // The songs' guitarists with a guitar of the song's (hidden profiles, before the characters are added).
+  const auto variants = SongVariants(characters, definitions, songs, presets);
   std::vector<ScriptAlias> aliases;
   std::vector<uint32_t> profiles;
   std::vector<MenuEntry> menu;
@@ -1300,10 +1521,12 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
     REXLOG_INFO("[imported characters] no definitions: the archives' pieces only");
   } else {
     const int added = AddCharacters(base, kernel->memory(), characters, presets, aliases, profiles, menu);
-    REXLOG_INFO("[imported characters] {} of {} characters added to CAS_Full_Body and imported_profiles_1..{}", added,
-                characters.size(), kProfileArrays);
+    REXLOG_INFO("[imported characters] {} of {} characters added to CAS_Full_Body and imported_profiles_1..{}, and {} "
+                "songs' variants",
+                added, characters.size() - variants.size(), kProfileArrays, variants.size());
   }
-  if (!SetScriptData(base, kernel->memory(), aliases, profiles) || !SetRockerMenu(base, kernel->memory(), menu)) {
+  if (!SetScriptData(base, kernel->memory(), aliases, profiles) || !SetRockerMenu(base, kernel->memory(), menu) ||
+      !SetSongBands(base, kernel->memory(), songs, characters, definitions, menu, variants)) {
     REXLOG_WARN("[imported characters] the data for our scripts not made: our scripts not loaded");
     return;
   }

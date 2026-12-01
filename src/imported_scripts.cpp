@@ -1,4 +1,4 @@
-// The imported characters' scripts (imported_scripts.h). The game's four are changed on their text from qb::Source:
+// The imported characters' scripts (imported_scripts.h). The game's are changed on their text from qb::Source:
 // a line we look for is written here with names, as a person reads the script, and found through qb::CanonicalLine
 // (names become keys); our lines go before or after it and the whole is compiled again. The same edits as
 // local_docs/evidence/88_qb_compiler/make_imported_scripts.py, whose output qb_script_test compares with these.
@@ -200,6 +200,37 @@ void PatchRockerMenu(Text& t) {
   t.Insert(i, kWorBack);
 }
 
+// --- the songs' bands (local_docs/94 section 5; our scripts in kBandScripts) -----------------------------------------
+// change_band_for_song: its end outside career (the game's band never changes there) gives the song's band.
+void PatchChangeBand(Text& t) {
+  constexpr std::string_view kFalse = "return struct{false}";
+  std::optional<size_t> last;
+  for (size_t i = 0; i < t.size(); ++i) {
+    if (t.Is(i, kFalse)) last = i;
+  }
+  t.Insert(Need(last, kFalse),
+           "// Imported characters (src/imported_characters.cpp): a song of an imported band gets its band.\n"
+           "imported_band_apply");
+}
+
+// The players' own characters back once the song is over: won, failed, or left (and at the next apply).
+void PatchRestore(Text& t) {
+  t.Insert(1, "// Imported characters (imported_band_apply): the players' own characters back.\nimported_band_restore");
+}
+
+// persistent_band_get_correct_vocals_character: for a singer the game plays (a part no one plays, and the song says
+// the singer's sex) it takes the player's own character again (character_id, not the chosen one), so a song's band
+// kept the player's vocalist (local_docs/94 section 9). A member the band gave is left in place.
+void PatchVocals(Text& t) {
+  constexpr std::string_view kRequire = "RequireParams struct{[n:player],all}";
+  const size_t i = Need(t.Find(kRequire), kRequire);
+  t.Insert(i + 1,
+           "// Imported characters (imported_band_apply): a song's band member stays.\n"
+           "if imported_band_holds player = <player>\n"
+           "    return struct{false}\n"
+           "endif");
+}
+
 struct Patcher {
   std::string_view name;
   void (*patch)(Text&);
@@ -209,6 +240,11 @@ constexpr Patcher kPatchers[] = {
     {"create_band_member", PatchBandMember},
     {"register_initial_character_profiles", PatchRegister},
     {"band_lobby_build_select_rocker_submenu", PatchRockerMenu},
+    {"change_band_for_song", PatchChangeBand},
+    {"persistent_band_get_correct_vocals_character", PatchVocals},
+    {"GuitarEvent_SongWon", PatchRestore},
+    {"GuitarEvent_SongFailed", PatchRestore},
+    {"ui_destroy_gameplay", PatchRestore},
 };
 
 // "Elige un rockero" by game (local_docs/87 "The rocker menu by game"): the games (GH WoR first, its list the game's
@@ -449,6 +485,141 @@ band_lobby_change_menu action = Forward menu = <variants_menu> player = <player>
 endscript
 )qb";
 
+
+// The songs' bands (local_docs/94 section 5; the data from src/imported_characters.cpp's SetSongBands). Written in the
+// game's own forms; the players' characters are set as the band lobby sets them (set_chosen_character_id), not stored.
+constexpr std::string_view kBandScripts = R"qb(
+// Called at change_band_for_song's end outside career. In Quickplay+ off the network, a song of $imported_song_bands
+// (its title and artist) gets its band: each part's player the member of that part ($imported_auto_assign: bots, the
+// parts no one plays; all, every part); a guitarist with the song's guitar is a profile of its own (the C++'s variant).
+script imported_band_apply
+imported_band_restore
+if ( $imported_auto_assign = off )
+    return
+endif
+if ( $is_network_game = 1 )
+    return
+endif
+gamemode_gettype
+if NOT ( <type> = quickplay )
+    return
+endif
+Playlist_GetCurrentSong
+if ( <current_song> = null OR <current_song> = none )
+    return
+endif
+if NOT FastStructureContains structure = $gh_songlist_props name = <current_song>
+    return
+endif
+song_struct = ( $gh_songlist_props . <current_song> )
+if NOT StructureContains structure = <song_struct> title
+    return
+endif
+if NOT StructureContains structure = <song_struct> artist
+    return
+endif
+songs = ( $imported_song_bands )
+GetArraySize <songs>
+num_songs = <array_size>
+if ( <num_songs> = 0 )
+    return
+endif
+found = 0
+i = 0
+begin
+    band = ( <songs> [ <i> ] )
+    if ( ( <song_struct> . title ) = ( <band> . title ) )
+        if ( ( <song_struct> . artist ) = ( <band> . artist ) )
+            found = 1
+            break
+        endif
+    endif
+    i = ( <i> + 1 )
+repeat <num_songs>
+if ( <found> = 0 )
+    return
+endif
+saved = { }
+given = { }
+get_player_infos_in_use
+i = 0
+begin
+    player = ( <player_infos_in_use> [ <i> ] )
+    GetPlayerInfo <player> part
+    member = none
+    if ( <part> = guitar )
+        member = ( <band> . guitarist )
+    elseif ( <part> = bass )
+        member = ( <band> . bassist )
+    elseif ( <part> = drum )
+        member = ( <band> . drummer )
+    elseif ( <part> = vocals )
+        member = ( <band> . vocalist )
+    endif
+    if ( $imported_auto_assign = bots )
+        if PlayerInfoEquals <player> in_game = 1
+            member = none
+        endif
+    endif
+    if NOT ( <member> = none )
+        if StructureContains structure = <given> <member>
+            member = none
+        endif
+    endif
+    if NOT ( <member> = none )
+        GetPlayerInfo <player> chosen_character_id
+        GetPlayerInfo <player> chosen_character_savegame
+        FormatText checksumname = key "player%i" i = <player>
+        AddParam structure_name = saved name = <key> value = { id = <chosen_character_id> savegame = <chosen_character_savegame> member = <member> }
+        AddParam structure_name = given name = <member> value = 1
+        GetPlayerInfo <player> character_savegame
+        savegame = <character_savegame>
+        if ( <savegame> < 0 )
+            get_persistent_band_savegame
+        endif
+        set_chosen_character_id player = <player> id = <member> savegame = <savegame> no_store
+    endif
+    i = ( <i> + 1 )
+repeat 4
+Change imported_band_saved = <saved>
+endscript
+
+// The players' own characters back (unless a player chose another meanwhile).
+script imported_band_restore
+saved = ( $imported_band_saved )
+GetMaxPlayers
+player = 1
+begin
+    FormatText checksumname = key "player%i" i = <player>
+    if StructureContains structure = <saved> <key>
+        entry = ( <saved> . <key> )
+        GetPlayerInfo <player> chosen_character_id
+        if ( <chosen_character_id> = ( <entry> . member ) )
+            set_chosen_character_id player = <player> id = ( <entry> . id ) savegame = ( <entry> . savegame ) no_store
+        endif
+    endif
+    player = ( <player> + 1 )
+repeat <max_players>
+Change imported_band_saved = { }
+endscript
+
+// true while the player plays the member imported_band_apply gave it (persistent_band_get_correct_vocals_character
+// leaves it then).
+script imported_band_holds
+RequireParams struct{[n:player],all}
+saved = ( $imported_band_saved )
+FormatText checksumname = key "player%i" i = <player>
+if StructureContains structure = <saved> <key>
+    GetPlayerInfo <player> chosen_character_id
+    if ( <chosen_character_id> = ( ( <saved> . <key> ) . member ) )
+        return struct{true}
+    endif
+endif
+return struct{false}
+endscript
+
+)qb";
+
 }  // namespace
 
 std::vector<std::string_view> PatchedScripts() {
@@ -496,7 +667,7 @@ bool Patch(std::string_view name, std::span<const uint8_t> body, qb::Script& out
 }
 
 bool CompileOwn(std::vector<qb::Script>& out, std::string* error) {
-  return qb::CompileFile(kOwnScripts, out, error);
+  return qb::CompileFile(kOwnScripts, out, error) && qb::CompileFile(kBandScripts, out, error);
 }
 
 }  // namespace imported_scripts
