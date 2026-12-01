@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -169,7 +171,10 @@ constexpr uint8_t kTypeStruct = 10;
 constexpr uint8_t kTypeArray = 12;
 constexpr uint8_t kTypeName = 13;
 
+// A block of the definitions: a [character], an [instrument] or an [instrument_preset] (`section`), its key=value
+// lines.
 struct Character {
+  std::string section;
   std::map<std::string, std::string> fields;
   std::string Get(const char* key) const {
     auto it = fields.find(key);
@@ -234,9 +239,10 @@ void ReadDefinitions(rex::filesystem::VirtualFileSystem* fs, const std::string& 
     std::string line = Trim(text.substr(at, end - at));
     at = end + 1;
     if (line.empty() || line[0] == '#') continue;
-    if (line == "[character]") {
-      out.emplace_back();
-      in_block = true;
+    if (line.front() == '[') {
+      const std::string section = line.size() > 2 && line.back() == ']' ? line.substr(1, line.size() - 2) : "";
+      in_block = section == "character" || section == "instrument" || section == "instrument_preset";
+      if (in_block) out.push_back({section, {}});
       continue;
     }
     const size_t eq = line.find('=');
@@ -297,6 +303,7 @@ constexpr uint8_t kTypeVector = 6;
 constexpr uint8_t kTypeScript = 7;
 
 constexpr uint8_t kTypeInteger = 1;
+constexpr uint8_t kTypeFloat = 2;
 
 // An imported character's place in "Elige un rockero" (SetRockerMenu), from the definitions.
 struct MenuEntry {
@@ -527,6 +534,251 @@ uint32_t MakeClothBones(uint8_t* base, Arena& arena, const std::string& text, co
   return MakeArray(base, arena, kTypeArray, lists, 0);
 }
 
+// A struct of components appended one by one: {name = value, ...} in the arena.
+class StructBuilder {
+ public:
+  StructBuilder(uint8_t* base, Arena& arena) : base_(base), arena_(arena), s_(arena.Alloc(8)) {
+    if (s_) S32(base_, s_, 0x00000100);
+    link_ = s_ + 4;
+  }
+  void Add(uint32_t name, uint8_t type, uint32_t value) {
+    const uint32_t c = s_ ? arena_.Alloc(16) : 0;
+    if (!c) return;
+    S32(base_, c, 0x00010000 | (uint32_t(type) << 8));
+    S32(base_, c + 4, name);
+    S32(base_, c + 8, value);
+    S32(base_, link_, c);
+    link_ = c + 12;
+  }
+  // A vector component: its value points to [00010000, x, y, z], as the game's loaded structs hold them.
+  void AddVector(uint32_t name, const float (&v)[3]) {
+    const uint32_t d = arena_.Alloc(16);
+    if (!d) return;
+    S32(base_, d, 0x00010000);
+    for (int i = 0; i < 3; ++i) {
+      uint32_t bits;
+      std::memcpy(&bits, &v[i], 4);
+      S32(base_, d + 4 + 4 * i, bits);
+    }
+    Add(name, kTypeVector, d);
+  }
+  uint32_t address() const { return s_; }
+
+ private:
+  uint8_t* base_;
+  Arena& arena_;
+  uint32_t s_, link_;
+};
+
+std::string LowerText(std::string s) {
+  for (char& c : s) c = char(std::tolower(uint8_t(c)));
+  return s;
+}
+
+// `text` cut at each `separator`, empty pieces left out.
+std::vector<std::string> SplitText(const std::string& text, char separator) {
+  std::vector<std::string> out;
+  for (size_t a = 0; a <= text.size();) {
+    size_t b = text.find(separator, a);
+    if (b == std::string::npos) b = text.size();
+    if (b > a) out.push_back(text.substr(a, b - a));
+    a = b + 1;
+  }
+  return out;
+}
+
+// --- the instruments -----------------------------------------------------------------------------------------------
+//
+// GH Van Halen's guitars and basses (local_docs/94): each is a set of part models, rigid on Bone_Guitar_Body, in the
+// game's own CAS part arrays, as the game's fixed-part guitars are (GTR66_ESP_Shini: a body whose Inclusion names its
+// own parts, disallow_customize). The definitions (same .txt as the characters'):
+//   [instrument]  array (CAS_Guitar_Body, cas_bass_bridges, ...), id (its desc_id: a part the game has already is
+//                 left out), mesh (an archive path without extension), game; a body's include
+//                 "CAS_Guitar_Neck:GTR_Neck_VH1;CAS_Guitar_Pickguards:none" (its Inclusion: part = the array, valid =
+//                 the ids); a bridge's guitar_string_start / guitar_string_end / bass_string_start / bass_string_end
+//                 "<global>:<field>=<number>,..." (the strings' placement: a global struct of that name made from the
+//                 numbers, a number with a point a float, else an integer; the component names the global, as the
+//                 game's bridges do, read by set_guitar_string_properties)
+//   [instrument_preset]  id, instrument (guitar or bass), name (the menus'), parts "CAS_Guitar_Body:Guitar_Body_VH1;..."
+// Each part becomes an entry of its array {desc_id, frontend_desc (its id, '_' as spaces), mesh, pak_num = 0,
+// random_weight = 0 (no random rocker gets it), ...}; each preset whose parts are all in the game one of
+// cag_factory_presets / cab_factory_presets (the rocker editor's instrument list), and the instrument a character's
+// guitar= / bass= names (AddCharacters). All before BuildCasLookupTables, as the full bodies.
+
+// A preset in the game: its parts (the array's key, the desc_id).
+struct InstrumentPreset {
+  bool bass = false;
+  std::vector<std::pair<uint32_t, uint32_t>> parts;
+};
+
+// An appearance's guitar and bass parts (the game's instrument_part_sets.guitar / .bass): what a preset replaces.
+constexpr const char* kGuitarParts[] = {"CAS_Guitar_Body",    "CAS_Guitar_Neck",    "CAS_Guitar_Head",
+                                        "CAS_Guitar_Pickguards", "CAS_Guitar_Bridges", "CAS_Guitar_Knobs",
+                                        "CAS_Guitar_Pickups", "CAS_Guitar_Misc",    "CAS_Guitar_Strings",
+                                        "cas_full_guitar"};
+constexpr const char* kBassParts[] = {"CAS_Bass_Body",    "CAS_Bass_Neck",    "CAS_Bass_Head",
+                                      "CAS_Bass_Pickguards", "CAS_Bass_Bridges", "CAS_Bass_Knobs",
+                                      "CAS_Bass_Pickups", "CAS_Bass_Misc",    "CAS_Bass_Strings",
+                                      "cas_full_bass"};
+
+// {field = number, ...} from "field=0.021,num_strings=6"; 0 for a malformed text.
+uint32_t MakeNumbers(uint8_t* base, Arena& arena, const std::string& text) {
+  StructBuilder s(base, arena);
+  int fields = 0;
+  for (const std::string& item : SplitText(text, ',')) {
+    const size_t eq = item.find('=');
+    if (eq == std::string::npos || eq == 0) return 0;
+    const std::string value = Trim(item.substr(eq + 1));
+    char* end = nullptr;
+    if (value.find_first_of(".eE") != std::string::npos) {
+      const float f = std::strtof(value.c_str(), &end);
+      uint32_t bits;
+      std::memcpy(&bits, &f, 4);
+      s.Add(QbKey(Trim(item.substr(0, eq))), kTypeFloat, bits);
+    } else {
+      s.Add(QbKey(Trim(item.substr(0, eq))), kTypeInteger, uint32_t(std::strtol(value.c_str(), &end, 10)));
+    }
+    if (end == value.c_str() || *end) return 0;
+    ++fields;
+  }
+  return fields ? s.address() : 0;
+}
+
+// The definitions' parts into the game's CAS arrays and their presets into the rocker editor's lists; the presets in
+// the game (their ids in lower case) for AddCharacters.
+std::map<std::string, InstrumentPreset> AddInstruments(uint8_t* base, rex::memory::Memory* memory,
+                                                       const std::vector<Character>& parts,
+                                                       const std::vector<Character>& presets) {
+  std::map<std::string, InstrumentPreset> out;
+  if (parts.empty() && presets.empty()) return out;
+  const uint32_t block_size = 0x10000 + 0x400 * uint32_t(parts.size() + presets.size());
+  const uint32_t block = memory->SystemHeapAlloc(block_size);
+  if (!block) return out;
+  Arena arena(base, block, block_size);
+  const uint32_t k_desc = QbKey("desc_id");
+  // Each array's desc_ids (by the array's key: cas_guitar_bridges and CAS_Guitar_Bridges are one), the game's and ours.
+  std::map<uint32_t, std::set<uint32_t>> ids;
+  auto ids_of = [&](uint32_t key, uint32_t array) -> std::set<uint32_t>& {
+    auto [it, fresh] = ids.try_emplace(key);
+    if (fresh) {
+      for (uint32_t e : ArrayStructs(base, array)) {
+        const uint32_t c = Component(base, e, k_desc);
+        if (c) it->second.insert(L32(base, c + 8));
+      }
+    }
+    return it->second;
+  };
+  std::vector<std::pair<uint32_t, std::vector<uint32_t>>> added;   // an array, its new entries
+  int part_count = 0, string_count = 0;
+  for (const Character& p : parts) {
+    const std::string array_name = p.Get("array"), id = p.Get("id"), mesh = p.Get("mesh");
+    const uint32_t array = GlobalArray(base, array_name);
+    if (!array || id.empty() || mesh.empty()) {
+      REXLOG_WARN("[imported instruments] '{}' left out: no array '{}' in the game, or no id or mesh", id, array_name);
+      continue;
+    }
+    std::set<uint32_t>& have = ids_of(QbKey(array_name), array);
+    if (have.count(QbKey(id))) {
+      REXLOG_WARN("[imported instruments] '{}' left out: {} has a part of that id already", id, array_name);
+      continue;
+    }
+    StructBuilder e(base, arena);
+    e.Add(k_desc, kTypeName, QbKey(id));
+    std::string text = id;
+    std::replace(text.begin(), text.end(), '_', ' ');
+    e.Add(QbKey("frontend_desc"), kTypeWideString, GuestWideString(base, arena, text));
+    e.Add(QbKey("mesh"), kTypeName, QbKey(mesh));
+    e.Add(QbKey("pak_num"), kTypeInteger, 0);
+    e.Add(QbKey("random_weight"), kTypeInteger, 0);
+    for (const char* key : {"guitar_string_start", "guitar_string_end", "bass_string_start", "bass_string_end"}) {
+      const std::string value = p.Get(key);
+      if (value.empty()) continue;
+      const size_t colon = value.find(':');
+      const uint32_t numbers = colon == std::string::npos ? 0 : MakeNumbers(base, arena, value.substr(colon + 1));
+      if (!numbers || !SetGlobal(base, arena, QbKey(value.substr(0, colon)), kTypeStruct, numbers)) {
+        REXLOG_WARN("[imported instruments] '{}': its {} not made (\"{}\"): the game's default strings", id, key, value);
+        continue;
+      }
+      e.Add(QbKey(key), kTypeName, QbKey(value.substr(0, colon)));
+      ++string_count;
+    }
+    const std::string include = p.Get("include");
+    if (!include.empty()) {
+      std::vector<uint32_t> rules;
+      for (const std::string& rule : SplitText(include, ';')) {
+        const size_t colon = rule.find(':');
+        if (colon == std::string::npos || colon == 0) continue;
+        std::vector<uint32_t> valid;
+        for (const std::string& v : SplitText(rule.substr(colon + 1), ',')) valid.push_back(QbKey(v));
+        if (valid.empty()) continue;
+        StructBuilder r(base, arena);
+        r.Add(QbKey("part"), kTypeName, QbKey(rule.substr(0, colon)));
+        r.Add(QbKey("valid"), kTypeArray, MakeArray(base, arena, kTypeName, valid, 0));
+        rules.push_back(r.address());
+      }
+      if (!rules.empty()) {
+        e.Add(QbKey("Inclusion"), kTypeArray, MakeStructArray(base, arena, rules, 0));
+        e.Add(0, kTypeName, QbKey("disallow_customize"));
+      }
+    }
+    if (arena.failed()) {
+      REXLOG_WARN("[imported instruments] '{}' and the parts after it left out: no guest memory", id);
+      break;
+    }
+    have.insert(QbKey(id));
+    auto it = std::find_if(added.begin(), added.end(), [&](const auto& a) { return a.first == array; });
+    if (it == added.end()) it = added.insert(added.end(), {array, {}});
+    it->second.push_back(e.address());
+    ++part_count;
+  }
+  for (const auto& [array, entries] : added) {
+    if (!AppendToArray(base, arena, array, entries)) {
+      REXLOG_WARN("[imported instruments] {} parts not added: their array is not a list of structs", entries.size());
+    }
+  }
+  std::vector<uint32_t> guitars, basses;
+  for (const Character& p : presets) {
+    const std::string id = p.Get("id");
+    InstrumentPreset preset;
+    preset.bass = p.Get("instrument") == "bass";
+    StructBuilder s(base, arena);
+    s.Add(QbKey("frontend_desc"), kTypeWideString, GuestWideString(base, arena, p.Get("name").empty() ? id : p.Get("name")));
+    std::string missing;
+    for (const std::string& part : SplitText(p.Get("parts"), ';')) {
+      const size_t colon = part.find(':');
+      const std::string array_name = colon == std::string::npos ? part : part.substr(0, colon);
+      const std::string desc = colon == std::string::npos ? "" : part.substr(colon + 1);
+      const uint32_t array = GlobalArray(base, array_name);
+      if (!array || desc.empty() || (LowerText(desc) != "none" && !ids_of(QbKey(array_name), array).count(QbKey(desc)))) {
+        missing = part;
+        break;
+      }
+      StructBuilder d(base, arena);
+      d.Add(k_desc, kTypeName, QbKey(desc));
+      s.Add(QbKey(array_name), kTypeStruct, d.address());
+      preset.parts.emplace_back(QbKey(array_name), QbKey(desc));
+    }
+    if (id.empty() || preset.parts.empty() || !missing.empty() || arena.failed()) {
+      REXLOG_WARN("[imported instruments] preset '{}' left out: {}", id,
+                  missing.empty() ? std::string("no parts or no guest memory") : "its part " + missing + " not in the game");
+      continue;
+    }
+    (preset.bass ? basses : guitars).push_back(s.address());
+    out[LowerText(id)] = std::move(preset);
+  }
+  const uint32_t cag = GlobalArray(base, "cag_factory_presets"), cab = GlobalArray(base, "cab_factory_presets");
+  if (!guitars.empty() && (!cag || !AppendToArray(base, arena, cag, guitars))) {
+    REXLOG_WARN("[imported instruments] cag_factory_presets not found: the guitars not in the rocker editor's list");
+  }
+  if (!basses.empty() && (!cab || !AppendToArray(base, arena, cab, basses))) {
+    REXLOG_WARN("[imported instruments] cab_factory_presets not found: the basses not in the rocker editor's list");
+  }
+  REXLOG_INFO("[imported instruments] {} of {} parts added to the game's CAS arrays ({} string placements), {} guitar "
+              "and {} bass presets",
+              part_count, parts.size(), string_count, guitars.size(), basses.size());
+  return out;
+}
+
 // Our profiles' arrays, imported_profiles_1 .. 8, 64 profiles each at most: one CharacterProfileRegister copies at
 // most 64 into a stack vector (sub_821CF258, the 65th crashes at the start; Panchovix's finding). Our version of
 // register_initial_character_profiles counts and registers the eight (type constant, category locked), so the game's
@@ -539,8 +791,8 @@ const uint32_t kRegisterProfilesScript = 0x42B9FA1A;  // register_initial_charac
 // `aliases` gets each one's skeleton_id and its like body's (GHWoRImportedArchiveHook makes the global
 // imported_skeleton_like of them).
 int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<Character>& characters,
-                  std::vector<ScriptAlias>& aliases, std::vector<uint32_t>& profiles_out,
-                  std::vector<MenuEntry>& menu_out) {
+                  const std::map<std::string, InstrumentPreset>& presets, std::vector<ScriptAlias>& aliases,
+                  std::vector<uint32_t>& profiles_out, std::vector<MenuEntry>& menu_out) {
   const uint32_t full_body = GlobalArray(base, "CAS_Full_Body");
   const uint32_t ghrockers = GlobalArray(base, "Preset_Musician_Profiles_GHRockers");
   if (!full_body || !ghrockers) {
@@ -556,7 +808,7 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
   const uint32_t k_name = QbKey("name"), k_fullname = QbKey("fullname"), k_appearance = QbKey("appearance");
   const uint32_t k_full = QbKey("CAS_Full_Body"), k_desc = QbKey("desc_id");
   std::vector<uint32_t> new_bodies, new_profiles, new_names;
-  int cloth_count = 0;
+  int cloth_count = 0, instrument_count = 0;
   std::vector<std::pair<uint32_t, uint32_t>> new_default_anims;
   for (const Character& ch : characters) {
     const std::string id = ch.Get("id"), like = ch.Get("like");
@@ -612,7 +864,38 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
       S32(base, full + 12, k_desc);
       S32(base, full + 16, QbKey(id));
     }
-    const uint32_t appearance = CloneStruct(base, arena, like_appearance, {}, {{k_full, kTypeStruct, full}});
+    // Its own guitar and bass (guitar= / bass=, presets in the game): the like profile's parts of that instrument
+    // replaced by the preset's, its Misc none (as the game's presets and profiles have it).
+    std::vector<uint32_t> appearance_drop;
+    std::vector<Override> appearance_set = {{k_full, kTypeStruct, full}};
+    std::string instruments;
+    for (const char* kind : {"guitar", "bass"}) {
+      const std::string want = ch.Get(kind);
+      if (want.empty()) continue;
+      auto it = presets.find(LowerText(want));
+      if (it == presets.end() || it->second.bass != (kind[0] == 'b')) {
+        REXLOG_WARN("[imported characters] '{}': its {} '{}' is not a {} preset in the game: the like profile's", id,
+                    kind, want, kind);
+        continue;
+      }
+      const bool bass = it->second.bass;
+      for (const char* part : bass ? std::span<const char* const>(kBassParts) : std::span<const char* const>(kGuitarParts)) {
+        appearance_drop.push_back(QbKey(part));
+      }
+      std::vector<std::pair<uint32_t, uint32_t>> parts = it->second.parts;
+      const uint32_t misc = QbKey(bass ? "CAS_Bass_Misc" : "CAS_Guitar_Misc");
+      if (std::none_of(parts.begin(), parts.end(), [&](const auto& x) { return x.first == misc; })) {
+        parts.emplace_back(misc, QbKey("none"));
+      }
+      for (const auto& [array, desc] : parts) {
+        StructBuilder d(base, arena);
+        d.Add(k_desc, kTypeName, desc);
+        appearance_set.push_back({array, kTypeStruct, d.address()});
+      }
+      instruments += fmt::format(", {} {}", kind, want);
+    }
+    if (!instruments.empty()) ++instrument_count;
+    const uint32_t appearance = CloneStruct(base, arena, like_appearance, appearance_drop, appearance_set);
     const uint32_t name = GuestWideString(base, arena, ch.Get("name").empty() ? id : ch.Get("name"));
     const uint32_t profile = CloneStruct(base, arena, like_profile, {QbKey("locked")},
                                          {{k_name, kTypeName, QbKey(id)},
@@ -638,7 +921,8 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
       a.has_sticks = ParseVector(ch.Get("stick_left"), a.stick_left) && ParseVector(ch.Get("stick_right"), a.stick_right);
       aliases.push_back(a);
     }
-    REXLOG_INFO("[imported characters] '{}' ({}): full body {}, like {}{}", id, ch.Get("name"), ch.Get("mesh"), like,
+    REXLOG_INFO("[imported characters] '{}' ({}): full body {}, like {}{}{}", id, ch.Get("name"), ch.Get("mesh"), like,
+                instruments,
                 new_default_anims.empty() || new_default_anims.back().first != QbKey(ch.Get("skeleton_id") + "_default")
                     ? std::string(", no default animation (its like body has no skeleton_id)")
                     : fmt::format(", default animation {:08X} -> {:08X}", new_default_anims.back().first,
@@ -650,6 +934,9 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
   profiles_out = new_profiles;
   if (cloth_count) {
     REXLOG_INFO("[imported characters] {} of them with cloth of their own (a .clt, local_docs/93)", cloth_count);
+  }
+  if (instrument_count) {
+    REXLOG_INFO("[imported characters] {} of them with an instrument of their own (local_docs/94)", instrument_count);
   }
   // What CharacterProfileInitGlobalTags adds for each of them to the save's checksum, taken out by
   // GHWoRImportedChecksumHook once our registration script is known to be loaded (GHWoRImportedArchiveHook).
@@ -680,42 +967,6 @@ uint32_t LE32(const std::string& s, size_t at) {
   if (at + 4 <= s.size()) std::memcpy(&v, s.data() + at, 4);
   return v;
 }
-
-// A struct of components appended one by one: {name = value, ...} in the arena.
-class StructBuilder {
- public:
-  StructBuilder(uint8_t* base, Arena& arena) : base_(base), arena_(arena), s_(arena.Alloc(8)) {
-    if (s_) S32(base_, s_, 0x00000100);
-    link_ = s_ + 4;
-  }
-  void Add(uint32_t name, uint8_t type, uint32_t value) {
-    const uint32_t c = s_ ? arena_.Alloc(16) : 0;
-    if (!c) return;
-    S32(base_, c, 0x00010000 | (uint32_t(type) << 8));
-    S32(base_, c + 4, name);
-    S32(base_, c + 8, value);
-    S32(base_, link_, c);
-    link_ = c + 12;
-  }
-  // A vector component: its value points to [00010000, x, y, z], as the game's loaded structs hold them.
-  void AddVector(uint32_t name, const float (&v)[3]) {
-    const uint32_t d = arena_.Alloc(16);
-    if (!d) return;
-    S32(base_, d, 0x00010000);
-    for (int i = 0; i < 3; ++i) {
-      uint32_t bits;
-      std::memcpy(&bits, &v[i], 4);
-      S32(base_, d + 4 + 4 * i, bits);
-    }
-    Add(name, kTypeVector, d);
-  }
-  uint32_t address() const { return s_; }
-
- private:
-  uint8_t* base_;
-  Arena& arena_;
-  uint32_t s_, link_;
-};
 
 // What our versions of the game's scripts read about the imported characters (empty structs with none):
 //   imported_skeleton_like  {our skeleton_id = the like body's skeleton_id}: the scripts that choose by a skeleton's
@@ -1003,12 +1254,26 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
     ++registered;
     const size_t before = characters.size();
     ReadDefinitions(fs, name, characters);
-    REXLOG_INFO("[imported characters] {} registered before cas_pieces, {} characters defined", archive,
-                characters.size() - before);
+    const auto defined = [&](const char* section) {
+      return std::count_if(characters.begin() + before, characters.end(),
+                           [&](const Character& c) { return c.section == section; });
+    };
+    REXLOG_INFO("[imported characters] {} registered before cas_pieces, {} characters defined, {} instrument parts, {} "
+                "instrument presets",
+                archive, defined("character"), defined("instrument"), defined("instrument_preset"));
   }
   if (!registered) {
     return;
   }
+  // The instruments and their presets (any pack's), apart from the characters.
+  std::vector<Character> instrument_parts, instrument_presets;
+  for (const Character& c : characters) {
+    if (c.section == "instrument") instrument_parts.push_back(c);
+    if (c.section == "instrument_preset") instrument_presets.push_back(c);
+  }
+  std::erase_if(characters, [](const Character& c) { return c.section != "character"; });
+  const std::map<std::string, InstrumentPreset> presets =
+      AddInstruments(base, kernel->memory(), instrument_parts, instrument_presets);
   // The characters the player switched off in the launcher (imported_characters_off): not added at all.
   {
     const std::string off = REXCVAR_GET(imported_characters_off);
@@ -1034,7 +1299,7 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
   if (characters.empty()) {
     REXLOG_INFO("[imported characters] no definitions: the archives' pieces only");
   } else {
-    const int added = AddCharacters(base, kernel->memory(), characters, aliases, profiles, menu);
+    const int added = AddCharacters(base, kernel->memory(), characters, presets, aliases, profiles, menu);
     REXLOG_INFO("[imported characters] {} of {} characters added to CAS_Full_Body and imported_profiles_1..{}", added,
                 characters.size(), kProfileArrays);
   }
@@ -1070,6 +1335,119 @@ void GHWoRImportedArchiveRoomHook(PPCRegister& r4) {
               r4.u32 + kOurs, r4.u32, kOurs);
   r4.u64 = r4.u32 + kOurs;
   g_archive_room.store(kOurs, std::memory_order_relaxed);
+}
+
+// [[midasm_hook]] 0x821CED80 (hooks/imported_characters.toml; sub_821CED40 = CharacterProfileGetList, at bl
+// 0x82395820): the function lists the registered profiles in a vector of 192 on its stack (the room at r1 + 96, its
+// begin / end / end of room at r1 + 864 / 868 / 872) whose append never checks the room. The game registers 129, so
+// past 63 imported characters a list of every profile wrote over the stack (the Rocker Creator crashed with 94 at a
+// write of the stack's top, 2026-12-01; Panchovix's "192 ids per call", reply_importer_2026-11-30.md). The vector
+// is pointed at a guest buffer of the thread's own with room for every profile ours and the game's can be; the
+// function and its sort (sub_821CE388) use it only through those three words, and its result is a new array.
+constexpr uint32_t kProfileListRoom = 1024;   // the game's 129, our 8 x 64, and room to spare
+void GHWoRImportedProfileListHook(PPCRegister& r1) {
+  if (!REXCVAR_GET(ghwor_imported_characters)) {
+    return;
+  }
+  thread_local uint32_t buffer = 0;
+  uint8_t* base = GuestBase();
+  if (!buffer) {
+    rex::system::KernelState* kernel = rex::system::kernel_state();
+    buffer = base && kernel && kernel->memory() ? kernel->memory()->SystemHeapAlloc(kProfileListRoom * 4) : 0;
+    if (!buffer) {
+      REXLOG_WARN("[imported characters] no guest memory for the profile list: the game's 192 kept");
+      return;
+    }
+  }
+  S32(base, r1.u32 + 864, buffer);
+  S32(base, r1.u32 + 868, buffer);
+  S32(base, r1.u32 + 872, buffer + kProfileListRoom * 4);
+}
+
+// [[midasm_hook]] 0x824E0DB8 and 0x824E0EC0 (hooks/imported_characters.toml; sub_824E0DB8, the CAS lookup: a part
+// array's key and a desc_id to the array's entry, through BuildCasLookupTables' tables or by walking the array): an
+// appearance that names a part the game does not have. A created rocker given an imported guitar and saved, then
+// started with that pack off (2026-12-01, Gustavo's test): the lookup returned 0 and the model builder read through
+// it (sub_824F84B8 at 0x824F8624, a read of guest 4; the 30-nov run 604 crashed the same way). The game itself never
+// asks for a part it lacks: "none" is an entry of every array that can be empty. So a miss is answered with a part
+// that stands in, the saved appearance left as it is (the imported part is back when its pack is): an instrument's
+// part from the game's first factory preset of that instrument (the whole instrument comes from it), else the array's
+// "none", else its first entry. Logged once a part.
+namespace {
+thread_local uint32_t t_lookup_part = 0, t_lookup_desc = 0;
+std::mutex g_stand_in_mutex;
+std::map<std::pair<uint32_t, uint32_t>, uint32_t> g_stand_ins;
+
+// The entry of the global array `part` whose desc_id is `desc`, or 0.
+uint32_t PartEntry(const uint8_t* base, uint32_t part, uint32_t desc) {
+  const uint32_t node = GlobalNode(base, part);
+  if (!node || base[node + 2] != kTypeArray) return 0;
+  for (uint32_t e : ArrayStructs(base, L32(base, node + 12))) {
+    const uint32_t c = Component(base, e, QbKey("desc_id"));
+    if (c && L32(base, c + 8) == desc) return e;
+  }
+  return 0;
+}
+
+uint32_t StandIn(uint8_t* base, uint32_t part, uint32_t desc) {
+  const uint32_t none = QbKey("none");
+  if (!desc || desc == none) return 0;
+  std::lock_guard lock(g_stand_in_mutex);
+  auto [it, fresh] = g_stand_ins.try_emplace({part, desc}, 0);
+  if (!fresh) return it->second;
+  uint32_t entry = 0, stand = 0;
+  const char* why = "";
+  // An instrument's part: the first factory preset's of that instrument.
+  for (const auto& [parts, presets] : {std::pair{std::span<const char* const>(kGuitarParts), "cag_factory_presets"},
+                                       std::pair{std::span<const char* const>(kBassParts), "cab_factory_presets"}}) {
+    if (std::none_of(parts.begin(), parts.end(), [&](const char* p) { return QbKey(p) == part; })) continue;
+    const uint32_t list = GlobalArray(base, presets);
+    const std::vector<uint32_t> all = list ? ArrayStructs(base, list) : std::vector<uint32_t>();
+    const uint32_t c = all.empty() ? 0 : Component(base, all[0], part);
+    const uint32_t d = c && base[c + 2] == kTypeStruct ? Component(base, L32(base, c + 8), QbKey("desc_id")) : 0;
+    if (d && (entry = PartEntry(base, part, L32(base, d + 8)))) {
+      stand = L32(base, d + 8);
+      why = presets;
+    }
+  }
+  if (!entry && (entry = PartEntry(base, part, none))) {
+    stand = none;
+    why = "none";
+  }
+  if (!entry) {
+    const uint32_t node = GlobalNode(base, part);
+    const std::vector<uint32_t> all =
+        node && base[node + 2] == kTypeArray ? ArrayStructs(base, L32(base, node + 12)) : std::vector<uint32_t>();
+    const uint32_t d = all.empty() ? 0 : Component(base, all[0], QbKey("desc_id"));
+    if (d) {
+      entry = all[0];
+      stand = L32(base, d + 8);
+      why = "the array's first";
+    }
+  }
+  it->second = entry;
+  if (entry) {
+    REXLOG_WARN("[imported characters] an appearance names the part {:08X} of the array {:08X}, which the game does "
+                "not have (an imported part whose pack is off?): {:08X} ({}) stands in",
+                desc, part, stand, why);
+  }
+  return entry;
+}
+}  // namespace
+
+void GHWoRCasLookupHook(PPCRegister& r3, PPCRegister& r4) {
+  t_lookup_part = r3.u32;
+  t_lookup_desc = r4.u32;
+}
+
+void GHWoRCasLookupMissHook(PPCRegister& r3) {
+  if (!REXCVAR_GET(ghwor_imported_characters)) {
+    return;
+  }
+  uint8_t* base = GuestBase();
+  if (base) {
+    r3.u64 = StandIn(base, t_lookup_part, t_lookup_desc);
+  }
 }
 
 // [[midasm_hook]] 0x821CDD18 (hooks/imported_characters.toml; CharacterProfileInitGlobalTags, sub_821CDC18, at mr

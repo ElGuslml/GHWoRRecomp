@@ -17,3 +17,16 @@ registers = ["r4", "r10"]
 address = 0x82509044   # bl 0x825087C8 (sub_82508FC0, making the archive manager: r4 = its archives' room, 4)
 name = "GHWoRImportedArchiveRoomHook"
 registers = ["r4"]
+[[midasm_hook]]
+address = 0x821CED80   # bl 0x82395820 (sub_821CED40 = CharacterProfileGetList: its 192-profile stack vector set up at r1 + 864)
+name = "GHWoRImportedProfileListHook"
+registers = ["r1"]
+[[midasm_hook]]
+address = 0x824E0DB8   # entry of sub_824E0DB8 (the CAS lookup: r3 = the part array's key, r4 = the desc_id)
+name = "GHWoRCasLookupHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x824E0EC0   # li r3,0 (sub_824E0DB8: no part of that desc_id)
+name = "GHWoRCasLookupMissHook"
+registers = ["r3"]
+after_instruction = true
