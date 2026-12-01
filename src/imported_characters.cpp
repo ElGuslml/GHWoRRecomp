@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <span>
@@ -104,8 +105,10 @@ bool GuestStringIs(const uint8_t* base, uint32_t address, const char* text) {
 
 std::atomic<bool> g_done{false};
 
-// What our profiles add to globaltag_checksum, taken back out of it (GHWoRImportedChecksumHook).
+// What our profiles add to globaltag_checksum, taken back out of it (GHWoRImportedChecksumHook); set from
+// g_pending_checksum_offset only when our profiles will be registered (our register_initial_character_profiles).
 std::atomic<uint32_t> g_checksum_offset{0};
+uint32_t g_pending_checksum_offset = 0;
 
 // --- the characters' definitions ------------------------------------------------------------------------------------
 //
@@ -118,13 +121,17 @@ std::atomic<uint32_t> g_checksum_offset{0};
 //   skeleton_id    the skeleton's name for the band member object (unique: the engine names its skeleton by it)
 //   like           a WoR profile to take the rest from (instruments, icon, the full body's common settings), e.g.
 //                  GH_Rocker_Axel
+//   stick_left, stick_right  the drum sticks' bake offsets "x,y,z" (the converter's: the drummer skeleton's
+//                  Bone_Guitar_Body / Bone_Guitar_Fret_Pos bind positions minus GH_Drummer_Male's, z negated, the
+//                  rule of the game's own <Who>_Drumstick_Offset); without them the like body's are used
 //   game, group, variant  where the menus list it (read later; the rocker menu by game, local_docs/87)
 //
 // Each becomes an entry of CAS_Full_Body (the like profile's full body cloned, its cloth left out, desc_id / mesh /
-// skeleton_id / body_skeleton / body_skeleton2 ours) and a profile in Preset_Musician_Profiles_Locked (the like profile
-// cloned: name and fullname ours, its appearance's CAS_Full_Body ours). Preset_Musician_Profiles_Locked is empty in the
-// game and register_initial_character_profiles registers it as constant and locked: shown unless a profile has a
-// `locked` field (is_profile_unlocked), and nothing of it goes into the save.
+// skeleton_id / body_skeleton / body_skeleton2 ours) and a profile in one of our arrays imported_profiles_1 .. 8 (the
+// like profile cloned: name and fullname ours, its appearance's CAS_Full_Body ours, its `locked` field left out). Our
+// version of register_initial_character_profiles registers those as the game does its empty
+// Preset_Musician_Profiles_Locked, constant and locked: shown unless a profile has a `locked` field
+// (is_profile_unlocked), and nothing of it goes into the save.
 //
 // A save's first word, globaltag_checksum, is a running sum that CharacterProfileInitGlobalTags (sub_821CDC18) adds
 // QBKey(name) + QBKey(type) of every registered profile to (the debug category's left out): with a profile more the
@@ -180,21 +187,27 @@ std::string Trim(std::string s) {
   return s.substr(i);
 }
 
-std::vector<Character> ReadDefinitions(rex::filesystem::VirtualFileSystem* fs) {
-  std::vector<Character> out;
-  rex::filesystem::Entry* entry = fs->ResolvePath(kDefinitionsFile);
-  if (!entry || entry->size() == 0 || entry->size() > (4u << 20)) {
-    return out;
+// A file of the game's data (with the overlays), whole; empty when missing or larger than `max`.
+std::string ReadGameFile(rex::filesystem::VirtualFileSystem* fs, const char* path, size_t max) {
+  rex::filesystem::Entry* entry = fs->ResolvePath(path);
+  if (!entry || entry->size() == 0 || entry->size() > max) {
+    return {};
   }
   rex::filesystem::File* file = nullptr;
   if (entry->Open(rex::filesystem::FileAccess::kFileReadData, &file) != rex::X_STATUS(0) || !file) {
-    return out;
+    return {};
   }
   std::string text(entry->size(), '\0');
   size_t read = 0;
   file->ReadSync(std::span<uint8_t>(reinterpret_cast<uint8_t*>(text.data()), text.size()), 0, &read);
   file->Destroy();
   text.resize(read);
+  return text;
+}
+
+std::vector<Character> ReadDefinitions(rex::filesystem::VirtualFileSystem* fs) {
+  std::vector<Character> out;
+  const std::string text = ReadGameFile(fs, kDefinitionsFile, 4u << 20);
   size_t at = 0;
   while (at < text.size()) {
     size_t end = text.find('\n', at);
@@ -258,6 +271,31 @@ uint32_t Component(const uint8_t* base, uint32_t s, uint32_t key) {
     if (L32(base, c + 4) == key) return c;
   }
   return 0;
+}
+
+// The interpreter's node types for our globals.
+constexpr uint8_t kTypeVector = 6;
+constexpr uint8_t kTypeScript = 7;
+
+// An imported character's data for our scripts (SetScriptData).
+struct ScriptAlias {
+  uint32_t skeleton = 0, like_skeleton = 0;
+  bool has_sticks = false;
+  float stick_left[3] = {}, stick_right[3] = {};
+};
+
+// "x,y,z" into three floats.
+bool ParseVector(const std::string& s, float (&v)[3]) {
+  const char* p = s.c_str();
+  for (int i = 0; i < 3; ++i) {
+    char* end = nullptr;
+    v[i] = std::strtof(p, &end);
+    if (end == p) return false;
+    p = end;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (i < 2 && *p++ != ',') return false;
+  }
+  return true;
 }
 
 // Guest memory for the new structs: one block, used from its start.
@@ -328,6 +366,32 @@ uint32_t CloneStruct(uint8_t* base, Arena& arena, uint32_t s, const std::vector<
   return header;
 }
 
+// A new global, a node of the interpreter's table as the game's loaded ones are (+0 00 20 TT 00, +4 its key, +8 its
+// file's key, 0 for ours, +12 its value, +16 the next node of the bucket), put first in its bucket once whole.
+uint32_t AddGlobal(uint8_t* base, Arena& arena, uint32_t key, uint8_t type, uint32_t value) {
+  const uint32_t table = L32(base, kGlobalTable);
+  const uint32_t node = table ? arena.Alloc(20) : 0;
+  if (!node) return 0;
+  S32(base, node, 0x00200000 | (uint32_t(type) << 8));
+  S32(base, node + 4, key);
+  S32(base, node + 12, value);
+  const uint32_t bucket = table + (key & 0x7FFF) * 4;
+  S32(base, node + 16, L32(base, bucket));
+  std::atomic_thread_fence(std::memory_order_release);
+  S32(base, bucket, node);
+  return node;
+}
+
+// A global's value set (a new global when there is none of that name); false when a global of another type has it.
+bool SetGlobal(uint8_t* base, Arena& arena, uint32_t key, uint8_t type, uint32_t value) {
+  const uint32_t node = GlobalNode(base, key);
+  if (!node) return AddGlobal(base, arena, key, type, value) != 0;
+  if (base[node + 2] != type) return false;
+  std::atomic_thread_fence(std::memory_order_release);
+  S32(base, node + 12, value);
+  return true;
+}
+
 // The text in guest memory: a C string, or UTF-16 big-endian from UTF-8 (the menus' names).
 uint32_t GuestString(uint8_t* base, Arena& arena, const std::string& s) {
   const uint32_t a = arena.Alloc(uint32_t(s.size()) + 1);
@@ -374,12 +438,43 @@ bool AppendToArray(uint8_t* base, Arena& arena, uint32_t array, const std::vecto
   return true;
 }
 
-// The definitions into CAS_Full_Body and Preset_Musician_Profiles_Locked; the count of characters added.
-int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<Character>& characters) {
+// An array global of structs: the header (+0 00 01 TT 00, +4 the count, +8 the one element or the list).
+uint32_t MakeStructArray(uint8_t* base, Arena& arena, const std::vector<uint32_t>& structs, uint32_t empty_word) {
+  const uint32_t header = arena.Alloc(12);
+  if (!header) return 0;
+  if (structs.empty()) {
+    S32(base, header, empty_word);
+    return header;
+  }
+  S32(base, header, 0x00010000 | (uint32_t(kTypeStruct) << 8));
+  S32(base, header + 4, uint32_t(structs.size()));
+  if (structs.size() == 1) {
+    S32(base, header + 8, structs[0]);
+    return header;
+  }
+  const uint32_t list = arena.Alloc(4 * uint32_t(structs.size()));
+  if (!list) return 0;
+  for (size_t i = 0; i < structs.size(); ++i) S32(base, list + 4 * uint32_t(i), structs[i]);
+  S32(base, header + 8, list);
+  return header;
+}
+
+// Our profiles' arrays, imported_profiles_1 .. 8, 64 profiles each at most: one CharacterProfileRegister copies at
+// most 64 into a stack vector (sub_821CF258, the 65th crashes at the start; Panchovix's finding). Our version of
+// register_initial_character_profiles counts and registers the eight (type constant, category locked), so the game's
+// own Preset_Musician_Profiles_Locked stays as it ships.
+constexpr int kProfileArrays = 8;
+constexpr size_t kProfilesPerArray = 64;
+const uint32_t kRegisterProfilesScript = 0x42B9FA1A;  // register_initial_character_profiles
+
+// The definitions into CAS_Full_Body and `profiles` (for imported_profiles_N); the count of characters added.
+// `aliases` gets each one's skeleton_id and its like body's (GHWoRImportedArchiveHook makes the global
+// imported_skeleton_like of them).
+int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<Character>& characters,
+                  std::vector<ScriptAlias>& aliases, std::vector<uint32_t>& profiles_out) {
   const uint32_t full_body = GlobalArray(base, "CAS_Full_Body");
   const uint32_t ghrockers = GlobalArray(base, "Preset_Musician_Profiles_GHRockers");
-  const uint32_t locked = GlobalArray(base, "Preset_Musician_Profiles_Locked");
-  if (!full_body || !ghrockers || !locked) {
+  if (!full_body || !ghrockers) {
     REXLOG_WARN("[imported characters] the game's character lists not found: no character added");
     return 0;
   }
@@ -414,6 +509,11 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
       REXLOG_WARN("[imported characters] '{}' left out: its like profile '{}' or its full body not found", id, like);
       continue;
     }
+    if (new_profiles.size() == kProfileArrays * kProfilesPerArray) {
+      REXLOG_WARN("[imported characters] '{}' and the ones after it left out: {} characters at most", id,
+                  kProfileArrays * kProfilesPerArray);
+      break;
+    }
     const uint32_t body = CloneStruct(
         base, arena, like_body, {QbKey("cloth"), QbKey("cloth_coll_skeleton"), QbKey("cloth_coll_bones")},
         {{k_desc, kTypeName, QbKey(id)},
@@ -446,6 +546,11 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
     if (like_skeleton_c && !ch.Get("skeleton_id").empty()) {
       new_default_anims.emplace_back(QbKey(ch.Get("skeleton_id") + "_default"),
                                      QbKeyAppend(L32(base, like_skeleton_c + 8), "_default"));
+      ScriptAlias a;
+      a.skeleton = QbKey(ch.Get("skeleton_id"));
+      a.like_skeleton = L32(base, like_skeleton_c + 8);
+      a.has_sticks = ParseVector(ch.Get("stick_left"), a.stick_left) && ParseVector(ch.Get("stick_right"), a.stick_right);
+      aliases.push_back(a);
     }
     REXLOG_INFO("[imported characters] '{}' ({}): full body {}, like {}{}", id, ch.Get("name"), ch.Get("mesh"), like,
                 new_default_anims.empty() || new_default_anims.back().first != QbKey(ch.Get("skeleton_id") + "_default")
@@ -453,18 +558,148 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
                     : fmt::format(", default animation {:08X} -> {:08X}", new_default_anims.back().first,
                                   new_default_anims.back().second));
   }
-  if (new_bodies.empty() || !AppendToArray(base, arena, full_body, new_bodies) ||
-      !AppendToArray(base, arena, locked, new_profiles)) {
+  if (new_bodies.empty() || !AppendToArray(base, arena, full_body, new_bodies)) {
     return 0;
   }
-  // What CharacterProfileInitGlobalTags adds for each of them to the save's checksum (GHWoRImportedChecksumHook).
+  profiles_out = new_profiles;
+  // What CharacterProfileInitGlobalTags adds for each of them to the save's checksum, taken out by
+  // GHWoRImportedChecksumHook once our registration script is known to be loaded (GHWoRImportedArchiveHook).
   uint32_t offset = 0;
   for (uint32_t name : new_names) offset += name + QbKey("constant");
-  g_checksum_offset.store(offset, std::memory_order_release);
+  g_pending_checksum_offset = offset;
   const size_t anims = std::min(new_default_anims.size(), kMaxDefaultAnims);
   std::copy_n(new_default_anims.begin(), anims, g_default_anims);
   g_default_anim_count.store(anims, std::memory_order_release);
   return int(new_bodies.size());
+}
+
+// --- our scripts ---------------------------------------------------------------------------------------------------
+//
+// pak\archive\cas_imported.qbc, written by our QB compiler (local_docs/88): "QBC1", a count, then for each script its
+// name's key, its contents checksum, its size and its bytecode (padded to 4), little-endian. A script's global node
+// holds at +12 a pointer to [contents checksum, uncompressed size, compressed size, data], the game's own in qb.pab
+// (a size equal to the other: stored as it is, as 947 of the game's scripts are); ours is pointed to the same way,
+// before any of them runs, or a new node when the game has no script of that name.
+constexpr char kScriptsFile[] = "game:\\data\\pak\\archive\\cas_imported.qbc";
+
+uint32_t LE32(const std::string& s, size_t at) {
+  uint32_t v = 0;
+  if (at + 4 <= s.size()) std::memcpy(&v, s.data() + at, 4);
+  return v;
+}
+
+// A struct of components appended one by one: {name = value, ...} in the arena.
+class StructBuilder {
+ public:
+  StructBuilder(uint8_t* base, Arena& arena) : base_(base), arena_(arena), s_(arena.Alloc(8)) {
+    if (s_) S32(base_, s_, 0x00000100);
+    link_ = s_ + 4;
+  }
+  void Add(uint32_t name, uint8_t type, uint32_t value) {
+    const uint32_t c = s_ ? arena_.Alloc(16) : 0;
+    if (!c) return;
+    S32(base_, c, 0x00010000 | (uint32_t(type) << 8));
+    S32(base_, c + 4, name);
+    S32(base_, c + 8, value);
+    S32(base_, link_, c);
+    link_ = c + 12;
+  }
+  // A vector component: its value points to [00010000, x, y, z], as the game's loaded structs hold them.
+  void AddVector(uint32_t name, const float (&v)[3]) {
+    const uint32_t d = arena_.Alloc(16);
+    if (!d) return;
+    S32(base_, d, 0x00010000);
+    for (int i = 0; i < 3; ++i) {
+      uint32_t bits;
+      std::memcpy(&bits, &v[i], 4);
+      S32(base_, d + 4 + 4 * i, bits);
+    }
+    Add(name, kTypeVector, d);
+  }
+  uint32_t address() const { return s_; }
+
+ private:
+  uint8_t* base_;
+  Arena& arena_;
+  uint32_t s_, link_;
+};
+
+// What our versions of the game's scripts read about the imported characters (empty structs with none):
+//   imported_skeleton_like  {our skeleton_id = the like body's skeleton_id}: the scripts that choose by a skeleton's
+//                           name (car_drum_stick_transforms' cases)
+//   imported_stick_offsets  {our skeleton_id = {left = (x,y,z), right = (x,y,z)}}: the drum sticks' bake offsets the
+//                           converter computed (stick_left / stick_right in the definitions), by the game's own rule
+//                           (local_docs/87 "The drum sticks' offsets")
+//   imported_profiles_1 .. 8 our characters' profiles, 64 each at most (kProfileArrays)
+bool SetScriptData(uint8_t* base, rex::memory::Memory* memory, const std::vector<ScriptAlias>& aliases,
+                   const std::vector<uint32_t>& profiles) {
+  const uint32_t size = 2 * 8 + uint32_t(aliases.size()) * (16 + 16 + 8 + 2 * (16 + 16)) + 2 * 20 +
+                        kProfileArrays * (12 + 20) + 4 * uint32_t(profiles.size());
+  const uint32_t block = memory->SystemHeapAlloc(size);
+  if (!block) return false;
+  Arena arena(base, block, size);
+  // An empty array as the game's own empty Preset_Musician_Profiles_Locked is.
+  const uint32_t locked = GlobalArray(base, "Preset_Musician_Profiles_Locked");
+  const uint32_t empty_word = locked && L32(base, locked + 4) == 0 ? L32(base, locked) : 0x00010000;
+  for (int n = 0; n < kProfileArrays; ++n) {
+    const size_t from = std::min(profiles.size(), n * kProfilesPerArray);
+    const size_t to = std::min(profiles.size(), from + kProfilesPerArray);
+    const uint32_t array = MakeStructArray(
+        base, arena, std::vector<uint32_t>(profiles.begin() + from, profiles.begin() + to), empty_word);
+    if (!array || !SetGlobal(base, arena, QbKey(fmt::format("imported_profiles_{}", n + 1)), kTypeArray, array)) {
+      return false;
+    }
+  }
+  StructBuilder like(base, arena), sticks(base, arena);
+  for (const ScriptAlias& a : aliases) {
+    like.Add(a.skeleton, kTypeName, a.like_skeleton);
+    if (a.has_sticks) {
+      StructBuilder pair(base, arena);
+      pair.AddVector(QbKey("left"), a.stick_left);
+      pair.AddVector(QbKey("right"), a.stick_right);
+      sticks.Add(a.skeleton, kTypeStruct, pair.address());
+    }
+  }
+  return !arena.failed() && SetGlobal(base, arena, QbKey("imported_skeleton_like"), kTypeStruct, like.address()) &&
+         SetGlobal(base, arena, QbKey("imported_stick_offsets"), kTypeStruct, sticks.address());
+}
+
+// Our compiled scripts into the game's globals: the count put in, -1 for a damaged file; `loaded` gets their keys.
+int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory::Memory* memory,
+                std::vector<uint32_t>& loaded) {
+  const std::string data = ReadGameFile(fs, kScriptsFile, 16u << 20);
+  if (data.empty()) return 0;
+  if (data.size() < 8 || data.compare(0, 4, "QBC1") != 0) return -1;
+  const uint32_t count = LE32(data, 4);
+  uint32_t need = 0;
+  size_t at = 8;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t size = LE32(data, at + 8);
+    if (at + 12 + size > data.size() || size > (1u << 20)) return -1;
+    need += 12 + ((size + 3) & ~3u) + 20;
+    at += 12 + ((size + 3) & ~3u);
+  }
+  const uint32_t block = memory->SystemHeapAlloc(need);
+  if (!block) return -1;
+  Arena arena(base, block, need);
+  int put = 0;
+  at = 8;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t key = LE32(data, at), checksum = LE32(data, at + 4), size = LE32(data, at + 8);
+    const uint32_t blob = arena.Alloc(12 + size);
+    S32(base, blob, checksum);
+    S32(base, blob + 4, size);
+    S32(base, blob + 8, size);
+    std::memcpy(base + blob + 12, data.data() + at + 12, size);
+    if (SetGlobal(base, arena, key, kTypeScript, blob)) {
+      ++put;
+      loaded.push_back(key);
+    } else {
+      REXLOG_WARN("[imported characters] script {:08X} left out: a global of another type has its name", key);
+    }
+    at += 12 + ((size + 3) & ~3u);
+  }
+  return put;
 }
 
 }  // namespace
@@ -507,13 +742,36 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
   }
   REXLOG_INFO("[imported characters] {} registered before cas_pieces", kOurArchive);
   const std::vector<Character> characters = ReadDefinitions(fs);
+  std::vector<ScriptAlias> aliases;
+  std::vector<uint32_t> profiles;
   if (characters.empty()) {
     REXLOG_INFO("[imported characters] no definitions ({}): the archive's pieces only", kDefinitionsFile);
+  } else {
+    const int added = AddCharacters(base, kernel->memory(), characters, aliases, profiles);
+    REXLOG_INFO("[imported characters] {} of {} characters added to CAS_Full_Body and imported_profiles_1..{}", added,
+                characters.size(), kProfileArrays);
+  }
+  if (!SetScriptData(base, kernel->memory(), aliases, profiles)) {
+    REXLOG_WARN("[imported characters] the data for our scripts not made: our scripts not loaded");
     return;
   }
-  const int added = AddCharacters(base, kernel->memory(), characters);
-  REXLOG_INFO("[imported characters] {} of {} characters added to CAS_Full_Body and Preset_Musician_Profiles_Locked",
-              added, characters.size());
+  std::vector<uint32_t> loaded;
+  const int scripts = LoadScripts(fs, base, kernel->memory(), loaded);
+  if (scripts < 0) {
+    REXLOG_WARN("[imported characters] {} damaged: our scripts not loaded", kScriptsFile);
+  } else if (scripts > 0) {
+    REXLOG_INFO("[imported characters] {} scripts of ours loaded, {} skeleton aliases, {} drum stick offsets",
+                scripts, aliases.size(),
+                std::count_if(aliases.begin(), aliases.end(), [](const ScriptAlias& a) { return a.has_sticks; }));
+  }
+  // Our profiles are registered by our register_initial_character_profiles only: without it nothing of theirs goes
+  // into the save's checksum, so nothing is taken out of it either.
+  if (std::find(loaded.begin(), loaded.end(), kRegisterProfilesScript) != loaded.end()) {
+    g_checksum_offset.store(g_pending_checksum_offset, std::memory_order_release);
+  } else if (!profiles.empty()) {
+    REXLOG_WARN("[imported characters] {} has no register_initial_character_profiles: our {} characters not listed",
+                kScriptsFile, profiles.size());
+  }
 }
 
 // [[midasm_hook]] 0x821CDD18 (hooks/imported_characters.toml; CharacterProfileInitGlobalTags, sub_821CDC18, at mr
