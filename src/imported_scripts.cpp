@@ -231,6 +231,129 @@ void PatchVocals(Text& t) {
            "endif");
 }
 
+// --- is_venue_unlocked (the imported venues, src/imported_venues.cpp) ------------------------------------------------
+// An imported venue is unlocked, with no tag of its own in the save (setup_generalvenuetags never names it).
+void PatchVenueUnlocked(Text& t) {
+  constexpr std::string_view kDebug = "if NOT StructureContains structure = ( $LevelZones . <venue> ) debug_only";
+  t.Insert(Need(t.Find(kDebug), kDebug),
+           "// Imported venues (src/imported_venues.cpp): unlocked, with no tag in the save.\n"
+           "if StructureContains structure = $imported_venue_ids <venue>\n"
+           "    return struct{true}\n"
+           "endif");
+}
+
+// --- band_lobby_build_select_venue_submenu (the venue menu by game) --------------------------------------------------
+// With imported venues it opens our games level (kVenueScripts); with wor_list (its "GH WoR" element) the game's own
+// list, whose back goes to the games level.
+constexpr std::string_view kVenueGamesFirst = R"qb(// Imported venues (src/imported_venues.cpp): the games level first.
+if NOT GotParam struct{wor_list}
+    if imported_venue_menu_has_games
+        imported_build_venue_games player = <player> submenu_index = <submenu_index>
+        return
+    endif
+endif)qb";
+
+constexpr std::string_view kVenueWorBack = R"qb(if GotParam struct{wor_list}
+    // An imported venue is not in this list: no focus on it (the game's search would end past the last element).
+    current_venue = ( $g_band_lobby_current_level )
+    if StructureContains structure = $imported_venue_ids <current_venue>
+        venue_options = {
+            options = <array>
+            add_shortcuts = 1
+            title = qs'2734D9A3'
+        }
+    endif
+    FormatText checksumname = games_menu "imported_venue_games%i" i = <submenu_index>
+    AddParam structure_name = venue_options name = back_script value = band_lobby_change_menu
+    AddParam structure_name = venue_options name = back_params value = { menu = <games_menu> action = back player = <player> submenu_index = <submenu_index> }
+endif)qb";
+
+void PatchVenueMenu(Text& t) {
+  constexpr std::string_view kCheck = "check_venue_unlocks";
+  constexpr std::string_view kState = "<submenu_states> = { <submenu_states> select_venue = <venue_options> }";
+  t.Insert(Need(t.Find(kCheck), kCheck), kVenueGamesFirst);
+  t.Insert(Need(t.Find(kState), kState), kVenueWorBack);
+}
+
+// --- create_crowd_models (the imported venues' 2D crowd) -------------------------------------------------------------
+// The impostor crowd's layout is a global config (WoR: 4 peds rendered side by side into a 1024x512 base); a venue of
+// another game has billboards whose texture coordinates address its own game's layout (GH5's 8 peds of a 1536 base),
+// and create_crowd_models asserts and stops on 8 models against 4 viewports. Our venues name their game's config
+// (imported_venue_crowd_configs, the C++'s), which WoR still holds.
+constexpr std::string_view kCrowdConfig = R"qb(// Imported venues (src/imported_venues.cpp): the crowd layout of the venue's own game.
+FormatText checksumname = imported_zone "%s" s = <pakname>
+if StructureContains structure = $imported_venue_crowd_configs <imported_zone>
+    crowd_config = ( $imported_venue_crowd_configs . <imported_zone> )
+endif)qb";
+
+void PatchCrowdModels(Text& t) {
+  constexpr std::string_view kStyle = "base_style = ( $ <crowd_config> . base_viewport_params . style )";
+  constexpr std::string_view kDisabled = "if ( $disable_crowd = 1 )";
+  t.Insert(Need(t.Find(kStyle), kStyle), kCrowdConfig);
+  // crowd_control animates the members of g_crowd_members (WoR's: crowd1..crowd4 and its 3D crowd's); first, before
+  // the script's early returns, the list for this zone's config (imported_crowd_members_update, kVenueScripts):
+  // GH5's 8 peds for its venues, WoR's own list again for WoR's.
+  t.Insert(Need(t.Find(kDisabled), kDisabled),
+           "// Imported venues (src/imported_venues.cpp): the crowd members for this zone's config.\n"
+           "imported_crowd_members_update");
+}
+
+// --- The encore stage (the imported venues in imported_venue_encore_zones) -------------------------------------------
+// GH5 and Band Hero build a venue's encore stage in the career's encore transition (<zone>_Encore_Transition: the
+// zone's <zone>_CreateEncore, cameras, the riser's animation...) and mark it played (encore_transitioned_played); a
+// song after it starts with the transition restartencore (<zone>_RestartEncore_TransitionSetup: the stage as after
+// the encore) and the flags LS_ENCORE_POST on / LS_ENCORE_PRE off, which make and kill the nodes created on them. WoR
+// has the same pieces (Transition_SelectTransition, Progression_SetProgressionNodeFlags, Transition_Play's
+// "%s_%p_TransitionSetup") but never runs an imported zone's encore. A venue in imported_venue_encore_zones plays as
+// one whose encore has played: Transition_SelectTransition marks it (restartencore, and the flags through
+// Progression_SetProgressionNodeFlags, run by guitar_support_init_players before Transition_Play), and
+// Progression_SetProgressionNodeFlags runs its <zone>_CreateEncore (the pieces made by script: Sideshow's figure).
+void PatchTransitionSelect(Text& t) {
+  constexpr std::string_view kPlayed = "if ( $encore_transitioned_played = true )";
+  t.Insert(Need(t.Find(kPlayed), kPlayed),
+           "// Imported venues (src/imported_venues.cpp): one with its encore stage plays as after its encore.\n"
+           "if StructureContains structure = $imported_venue_encore_zones <next_zone>\n"
+           "    Change struct{encore_transitioned_played=true}\n"
+           "endif");
+}
+
+void PatchProgressionFlags(Text& t) {
+  constexpr std::string_view kBranch = "if ( <ls_encore> = 1 )";
+  constexpr std::string_view kSetup = "GetPakManCurrentName struct{map=zones}";
+  t.Insert(Need(t.Find(kBranch), kBranch),
+           "// Imported venues (src/imported_venues.cpp): one with its encore stage has the encore's flags.\n"
+           "GetPakManCurrent struct{map=zones}\n"
+           "if StructureContains structure = $imported_venue_encore_zones <pak>\n"
+           "    ls_encore = 1\n"
+           "endif");
+  t.Insert(Need(t.Find(kSetup), kSetup),
+           "// Imported venues: and the pieces its encore makes by script (the transition restartencore then runs\n"
+           "// <zone>_RestartEncore_TransitionSetup, the stage as after the encore).\n"
+           "GetPakManCurrent struct{map=zones}\n"
+           "if StructureContains structure = $imported_venue_encore_zones <pak>\n"
+           "    GetPakManCurrentName struct{map=zones}\n"
+           "    FormatText checksumname = imported_encore_create \"%s_CreateEncore\" s = <pakname>\n"
+           "    if ScriptExists <imported_encore_create>\n"
+           "        <imported_encore_create>\n"
+           "    endif\n"
+           "endif");
+}
+
+// --- create_visualizer (the imported venues' screens) ----------------------------------------------------------------
+// The venue's visualizer (an audio-driven preset drawn into the zone's texture tex\zones\Z_visualizer\OG_visualizer.dds,
+// on its screens) is made only for the zones of venues_requiring_visualizer, which names WoR's: a venue of another game
+// whose screens showed it there (imported_venue_visualizer_zones) keeps it. Its presets are the game's own or the
+// zone's (its <zone>_visualizer_banks; the converter adds the ones WoR lacks).
+void PatchCreateVisualizer(Text& t) {
+  constexpr std::string_view kList = "if NOT ArrayContains array = ( $venues_requiring_visualizer ) contains = <pak>";
+  const size_t i = Need(t.Find(kList), kList);
+  t.Insert(i + 1,
+           "    // Imported venues (src/imported_venues.cpp): one whose screens showed the visualizer keeps it.\n"
+           "    if NOT StructureContains structure = $imported_venue_visualizer_zones <pak>");
+  const size_t end = Need(t.Find("endif", i + 2), "endif");
+  t.Insert(end, "    endif");
+}
+
 struct Patcher {
   std::string_view name;
   void (*patch)(Text&);
@@ -245,6 +368,12 @@ constexpr Patcher kPatchers[] = {
     {"GuitarEvent_SongWon", PatchRestore},
     {"GuitarEvent_SongFailed", PatchRestore},
     {"ui_destroy_gameplay", PatchRestore},
+    {"is_venue_unlocked", PatchVenueUnlocked},
+    {"band_lobby_build_select_venue_submenu", PatchVenueMenu},
+    {"create_crowd_models", PatchCrowdModels},
+    {"Transition_SelectTransition", PatchTransitionSelect},
+    {"Progression_SetProgressionNodeFlags", PatchProgressionFlags},
+    {"create_visualizer", PatchCreateVisualizer},
 };
 
 // "Elige un rockero" by game (local_docs/87 "The rocker menu by game"): the games (GH WoR first, its list the game's
@@ -620,6 +749,201 @@ endscript
 
 )qb";
 
+// The venue menu by game (local_docs/95): "GH WoR" (the game's list) and each game with imported venues, then a
+// game's venues. Each level a state of band_lobby_submenu_states of its own, made as
+// band_lobby_build_select_venue_submenu makes select_venue; the data is the C++'s imported_venue_menu
+// (src/imported_venues.cpp). A venue's element is the game's own (band_lobby_change_global). Written in the game's
+// own forms.
+constexpr std::string_view kVenueScripts = R"qb(
+// g_crowd_members for the zone loaded (called first in create_crowd_models): its crowd config's 2D peds crowd1..crowdN
+// (N its ped viewports: an imported venue's own config, imported_venue_crowd_configs, else the game's), then the list's
+// other members (the 3D crowd's) in their order. For WoR's own zones that is WoR's list as it ships.
+script imported_crowd_members_update
+if NOT GlobalExists struct{name=g_crowd_members}
+    return
+endif
+crowd_config = $crowd_config_xenon
+if GetPakManCurrentName struct{map=zones}
+    FormatText checksumname = imported_zone "%s" s = <pakname>
+    if StructureContains structure = $imported_venue_crowd_configs <imported_zone>
+        crowd_config = ( $imported_venue_crowd_configs . <imported_zone> )
+    endif
+endif
+GetArraySize ( $ <crowd_config> . ped_viewport_params )
+num_peds = <array_size>
+members = [ ]
+i = 1
+begin
+    FormatText checksumname = ped "crowd%d" d = <i>
+    AddArrayElement array = <members> element = <ped>
+    members = <array>
+    i = ( <i> + 1 )
+repeat <num_peds>
+old = ( $g_crowd_members )
+GetArraySize <old>
+num_old = <array_size>
+if ( <num_old> > 0 )
+    i = 0
+    begin
+        member = ( <old> [ <i> ] )
+        if NOT StructureContains structure = $imported_crowd_peds <member>
+            AddArrayElement array = <members> element = <member>
+            members = <array>
+        endif
+        i = ( <i> + 1 )
+    repeat <num_old>
+endif
+Change g_crowd_members = <members>
+endscript
+
+// true when the imported venues' menu has a game (our band_lobby_build_select_venue_submenu opens it then).
+script imported_venue_menu_has_games
+games = ( ( $imported_venue_menu ) . games )
+GetArraySize <games>
+if ( <array_size> > 0 )
+    return struct{true}
+endif
+return struct{false}
+endscript
+
+// true when the venue is one of the game's (an element of imported_venue_menu's games).
+script imported_venue_in_game
+RequireParams struct{[n:game,venue],all}
+venues = ( <game> . venues )
+GetArraySize <venues>
+num = <array_size>
+if ( <num> > 0 )
+    i = 0
+    begin
+        if ( ( ( <venues> [ <i> ] ) . id ) = <venue> )
+            return struct{true}
+        endif
+        i = ( <i> + 1 )
+    repeat <num>
+endif
+return struct{false}
+endscript
+
+// Level 1: "GH WoR" (the game's list) and the games with imported venues. The current venue's game gets the venue's
+// key as its checksum, so focus_param = venue focuses it.
+script imported_build_venue_games
+RequireParams struct{[n:player,submenu_index],all}
+submenu_states = ( $band_lobby_submenu_states )
+current_venue = ( $g_band_lobby_current_level )
+games = ( ( $imported_venue_menu ) . games )
+wor_checksum = imported_venues_wor
+if NOT StructureContains structure = $imported_venue_ids <current_venue>
+    wor_checksum = <current_venue>
+endif
+array = [ ]
+AddArrayElement {
+    array = <array>
+    element = {
+        text = ( ( $imported_venue_menu ) . wor_text )
+        checksum = <wor_checksum>
+        choose_script = band_lobby_build_select_venue_submenu
+        select_params = { wor_list }
+    }
+}
+GetArraySize <games>
+num_games = <array_size>
+i = 0
+begin
+    game = ( <games> [ <i> ] )
+    checksum = ( <game> . id )
+    if imported_venue_in_game game = <game> venue = <current_venue>
+        checksum = <current_venue>
+    endif
+    AddArrayElement {
+        array = <array>
+        element = {
+            text = ( <game> . text )
+            checksum = <checksum>
+            choose_script = imported_build_venue_list
+            select_params = { game_index = <i> }
+        }
+    }
+    i = ( <i> + 1 )
+repeat <num_games>
+FormatText checksumname = games_menu "imported_venue_games%i" i = <submenu_index>
+state = {
+    options = <array>
+    add_shortcuts = 1
+    focus_param = venue
+    back_script = band_lobby_change_menu
+    back_params = {
+        menu = main
+        action = back
+        player = <player>
+        submenu_index = <submenu_index>
+    }
+    title = qs'2734D9A3'
+}
+AddParam structure_name = submenu_states name = <games_menu> value = <state>
+Change band_lobby_submenu_states = <submenu_states>
+band_lobby_change_menu action = Forward menu = <games_menu> player = <player> submenu_index = <submenu_index>
+endscript
+
+// Level 2: a game's venues, each element as the game's own venue elements are.
+script imported_build_venue_list
+RequireParams struct{[n:player,submenu_index,game_index],all}
+submenu_states = ( $band_lobby_submenu_states )
+current_venue = ( $g_band_lobby_current_level )
+games = ( ( $imported_venue_menu ) . games )
+game = ( <games> [ <game_index> ] )
+venues = ( <game> . venues )
+found = 0
+array = [ ]
+GetArraySize <venues>
+num_venues = <array_size>
+i = 0
+begin
+    venue = ( <venues> [ <i> ] )
+    venue_id = ( <venue> . id )
+    if ( <venue_id> = <current_venue> )
+        found = 1
+    endif
+    AddArrayElement {
+        array = <array>
+        element = {
+            text = ( <venue> . text )
+            checksum = <venue_id>
+            choose_script = band_lobby_change_global
+            select_params = {
+                global = g_band_lobby_current_level
+                value = <venue_id>
+                action = back
+                menu = main
+                player = <player>
+                submenu_index = <submenu_index>
+            }
+        }
+    }
+    i = ( <i> + 1 )
+repeat <num_venues>
+FormatText checksumname = games_menu "imported_venue_games%i" i = <submenu_index>
+FormatText checksumname = list_menu "imported_venue_list%i" i = <submenu_index>
+state = {
+    options = <array>
+    add_shortcuts = 1
+    back_script = band_lobby_change_menu
+    back_params = {
+        menu = <games_menu>
+        action = back
+        player = <player>
+        submenu_index = <submenu_index>
+    }
+    title = qs'2734D9A3'
+}
+if ( <found> = 1 )
+    AddParam structure_name = state name = focus_param value = venue
+endif
+AddParam structure_name = submenu_states name = <list_menu> value = <state>
+Change band_lobby_submenu_states = <submenu_states>
+band_lobby_change_menu action = Forward menu = <list_menu> player = <player> submenu_index = <submenu_index>
+endscript
+)qb";
+
 }  // namespace
 
 std::vector<std::string_view> PatchedScripts() {
@@ -667,7 +991,8 @@ bool Patch(std::string_view name, std::span<const uint8_t> body, qb::Script& out
 }
 
 bool CompileOwn(std::vector<qb::Script>& out, std::string* error) {
-  return qb::CompileFile(kOwnScripts, out, error) && qb::CompileFile(kBandScripts, out, error);
+  return qb::CompileFile(kOwnScripts, out, error) && qb::CompileFile(kBandScripts, out, error) &&
+         qb::CompileFile(kVenueScripts, out, error);
 }
 
 }  // namespace imported_scripts

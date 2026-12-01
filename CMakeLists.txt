@@ -73,8 +73,10 @@ set(GHWOR_SOURCES
     src/framerate.cpp
     src/gameplay.cpp
     src/highway_images.cpp
+    src/guest_qb.cpp
     src/imported_characters.cpp
     src/imported_scripts.cpp
+    src/imported_venues.cpp
     src/intro.cpp
     src/keyboard.cpp
     src/lighting_job.cpp

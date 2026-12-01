@@ -1,0 +1,371 @@
+// Venues imported from other Guitar Hero games (local_docs/95; work in progress on feat/imported-venues).
+//
+// The launcher converts a venue's zone pak from the player's own files of the other game into WoR's layout (scenes'
+// mesh records, Havok collision as WoR's stub; local_docs/95) and writes it into that game's mod pack, with the
+// definitions beside it:
+//   files\data\zones\<zone>.pak.xen                 the venue (Z_Vegas.pak.xen), not compressed: the zone loader
+//                                                   opens data\zones\<zone>.pak.xen first, and the game's own zones
+//                                                   only through compress.toc's entries (data\compressed\ZONES)
+//   files\data\zones\imported_venues_<game>.txt      "[venue]" blocks of key=value lines:
+//     id     the venue's key in LevelZones, the source game's own (load_z_vegas); a key WoR has is left out
+//     zone   the zone, its pak's name (Z_Vegas)
+//     name   the menus' text (UTF-8); title_qs: WoR's localized string of it, its key in hex (GH5's venue names are
+//            in WoR's strings in its five languages: Neon Oasis = EAB93C80), shown instead when given
+//     game   the source game (gh5, bh, ...): where the menu lists it
+//     crowd_config  the impostor crowd's layout its billboards were made for, a config WoR holds
+//            (crowd_config_nojiggle_2x_1536_xenon for GH5's and Band Hero's: 8 peds; WoR's own is 4)
+//     visualizer  1: its screens show the visualizer in its own game (that game's venues_requiring_visualizer)
+// The pak has the zone's 2D crowd as WoR names it, <zone>_2D_crowd_models (GH5's <zone>_crowd_models), in a QB file of
+// its own. At the start, from the imported characters' hook at LoadArchive (src/imported_characters.cpp; before
+// memory_create_zone_maps makes the zones' map from GHZones), each venue whose pak is there gets:
+//   LevelZones.<id>      {zone = <zone>, name = "<zone>", title = <name>}: Load_Venue loads "<zone>.pak" by it
+//   GHZones.<zone>       a copy of GHZones.Z_PunkStage with its name: the zone's budgets (Common_GH_Zone_Params)
+// and our scripts read (src/imported_scripts.cpp):
+//   imported_venue_ids   {<id> = 1, ...}: is_venue_unlocked says unlocked (no tag of theirs in the save)
+//   imported_venue_menu  {wor_text = "GH WoR", games = [{id, text, venues = [{id, text}]}]}: the venue menu by game
+//   imported_venue_crowd_configs  {<zone> = <crowd_config>, ...}: create_crowd_models' layout for the zone
+//   imported_venue_encore_zones  {<zone> = 1, ...}: the venue plays with its encore stage, as GH5 has it after an encore
+//   imported_venue_visualizer_zones  {<zone> = 1, ...}: create_visualizer keeps the visualizer for it (WoR's own list,
+//                        venues_requiring_visualizer, names WoR's zones only), drawn into the zone's
+//                        OG_visualizer.dds as in its own game
+//                        (every imported venue for now; a normal / encore choice is to come)
+//   imported_crowd_peds  {crowd1 = 1 .. crowd16 = 1}: our create_crowd_models makes g_crowd_members the config's
+//                        2D peds (crowd1..crowdN) and the 3D crowd's members (crowd_control animates that list; WoR's
+//                        lists 4 2D peds, and GH5's config's peds 5-8 stood in their bind pose)
+// They are not put into LevelZoneArray: setup_generalvenuetags adds every venue there to the save's
+// globaltag_checksum (the imported characters' damaged-save trap, local_docs/87), so the saves stay as they are with
+// or without them, and the game's own lists (the random venue, Party Play's pause menu) never name them.
+//
+// ghwor_imported_venues = false: nothing of theirs is added (the game as it ships).
+
+#include "imported_venues.h"
+
+#include <rex/cvar.h>
+#include <rex/filesystem.h>
+#include <rex/filesystem/vfs.h>
+#include <rex/hook.h>
+#include <rex/logging.h>
+#include <rex/ppc/context.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "guest_qb.h"
+
+REXCVAR_DEFINE_BOOL(ghwor_imported_venues, true, "GHWoR",
+                    "Load the venues the launcher imported from other Guitar Hero games (data\\zones\\"
+                    "imported_venues_<game>.txt and their zone paks): the band lobby's venue menu lists them by game. "
+                    "false = not loaded");
+
+REXCVAR_DEFINE_STRING(imported_venues_off, "", "GHWoR",
+                      "The imported venues left out of the game (the launcher's switches): their ids in the "
+                      "definitions (load_z_vegas, ...), separated by |");
+
+namespace imported_venues {
+namespace {
+
+using namespace guest_qb;
+
+// The source games, in release order (the menu's order; src/imported_characters.cpp's kGames).
+constexpr std::pair<const char*, const char*> kGames[] = {
+    {"gh3", "GH III"}, {"gha", "GH Aerosmith"}, {"ghwt", "GH World Tour"}, {"ghm", "GH Metallica"},
+    {"ghsh", "GH Smash Hits"}, {"gh5", "GH5"}, {"bh", "Band Hero"}, {"ghvh", "GH Van Halen"},
+};
+
+constexpr char kZonesFolder[] = "game:\\data\\zones\\";
+// The WoR zone whose GHZones entry ours copy (Common_GH_Zone_Params: every stage of the game's has those budgets).
+constexpr char kLikeZone[] = "Z_PunkStage";
+
+struct Venue {
+  std::map<std::string, std::string> fields;
+  std::string Get(const char* key) const {
+    auto it = fields.find(key);
+    return it == fields.end() ? std::string() : it->second;
+  }
+};
+
+// A game's definitions (imported_venues_<game>.txt) appended to `out`.
+void ReadDefinitions(rex::filesystem::VirtualFileSystem* fs, const std::string& game, std::vector<Venue>& out) {
+  const std::string text =
+      ReadGameFile(fs, (std::string(kZonesFolder) + "imported_venues_" + game + ".txt").c_str(), 1u << 20);
+  size_t at = 0;
+  bool in_block = false;
+  while (at < text.size()) {
+    size_t end = text.find('\n', at);
+    if (end == std::string::npos) end = text.size();
+    std::string line = Trim(text.substr(at, end - at));
+    at = end + 1;
+    if (line.empty() || line[0] == '#') continue;
+    if (line.front() == '[') {
+      in_block = line == "[venue]";
+      if (in_block) {
+        out.push_back({});
+        out.back().fields["game"] = game;
+      }
+      continue;
+    }
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos || !in_block) continue;
+    out.back().fields[Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
+  }
+}
+
+// A component appended to a struct already in memory (its last component's next set once the node is whole).
+bool AppendComponent(uint8_t* base, Arena& arena, uint32_t s, uint32_t key, uint8_t type, uint32_t value) {
+  uint32_t link = s + 4;
+  for (int guard = 0; L32(base, link) && guard < 100000; ++guard) link = L32(base, link) + 12;
+  if (L32(base, link)) return false;
+  const uint32_t node = arena.Alloc(16);
+  if (!node) return false;
+  S32(base, node, 0x00010000 | (uint32_t(type) << 8));
+  S32(base, node + 4, key);
+  S32(base, node + 8, value);
+  std::atomic_thread_fence(std::memory_order_release);
+  S32(base, link, node);
+  return true;
+}
+
+// A struct global's struct (0 when there is none of that name).
+uint32_t GlobalStruct(const uint8_t* base, std::string_view name) {
+  const uint32_t node = GlobalNode(base, QbKey(name));
+  return node && base[node + 2] == kTypeStruct ? L32(base, node + 12) : 0;
+}
+
+// A venue's text: the localized string WoR has for it (title_qs, its key in hex: the game's text in the player's
+// language), else its name (UTF-8), else its zone.
+void AddTitle(uint8_t* base, Arena& arena, StructBuilder& s, uint32_t key, const Venue& v) {
+  const std::string qs = v.Get("title_qs");
+  char* end = nullptr;
+  const unsigned long qs_key = qs.empty() ? 0 : std::strtoul(qs.c_str(), &end, 16);
+  if (qs_key && end && *end == '\0') {
+    s.Add(key, kTypeLocalized, uint32_t(qs_key));
+    return;
+  }
+  s.Add(key, kTypeWideString, GuestWideString(base, arena, v.Get("name").empty() ? v.Get("zone") : v.Get("name")));
+}
+
+std::vector<std::string> SwitchedOff() {
+  std::vector<std::string> ids;
+  const std::string off = REXCVAR_GET(imported_venues_off);
+  for (size_t a = 0; a <= off.size();) {
+    size_t b = off.find('|', a);
+    if (b == std::string::npos) b = off.size();
+    if (b > a) ids.push_back(off.substr(a, b - a));
+    a = b + 1;
+  }
+  return ids;
+}
+
+}  // namespace
+
+bool Present(rex::filesystem::VirtualFileSystem* fs) {
+  if (!fs || !REXCVAR_GET(ghwor_imported_venues)) return false;
+  for (const auto& [game, text] : kGames) {
+    if (fs->ResolvePath(std::string(kZonesFolder) + "imported_venues_" + game + ".txt")) return true;
+  }
+  return false;
+}
+
+int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory::Memory* memory) {
+  std::vector<Venue> venues;
+  if (fs && REXCVAR_GET(ghwor_imported_venues)) {
+    for (const auto& [game, text] : kGames) ReadDefinitions(fs, game, venues);
+  }
+  const uint32_t size = 4096 + 768 * uint32_t(venues.size());
+  const uint32_t block = memory->SystemHeapAlloc(size);
+  if (!block) return -1;
+  Arena arena(base, block, size);
+  const uint32_t level_zones = GlobalStruct(base, "LevelZones");
+  const uint32_t gh_zones = GlobalStruct(base, "GHZones");
+  const uint32_t like = gh_zones ? Component(base, gh_zones, QbKey(kLikeZone)) : 0;
+  const uint32_t like_struct = like && base[like + 2] == kTypeStruct ? L32(base, like + 8) : 0;
+  if (!venues.empty() && (!level_zones || !like_struct)) {
+    REXLOG_WARN("[imported venues] the game's LevelZones / GHZones.{} not found: no venue added", kLikeZone);
+    venues.clear();
+  }
+  const std::vector<std::string> off = SwitchedOff();
+  // The venues added, by game in kGames' order, each game's in the definitions' order.
+  std::map<std::string, std::vector<const Venue*>> by_game;
+  StructBuilder ids(base, arena);
+  StructBuilder crowd_configs(base, arena);
+  // The zones that play with their encore stage (our Transition_SelectTransition / Progression_SetProgressionNodeFlags,
+  // src/imported_scripts.cpp): every imported venue for now (Gustavo, 2026-12-01); a choice between the normal and the
+  // encore stage is to come (local_docs/95).
+  StructBuilder encore_zones(base, arena);
+  StructBuilder visualizer_zones(base, arena);
+  // The 2D crowd's peds by name (crowd1 .. crowd16) for our create_crowd_models' rebuild of g_crowd_members
+  // (imported_crowd_members_update): crowd_control animates the members of that list, WoR's 4 2D peds (crowd1..crowd4)
+  // and its 3D crowd's; a config of 8 (GH5's) left crowd5..crowd8 in their bind pose. (g_crowd_members itself is not
+  // loaded yet here: guitar_crowd_animation.qb comes later.)
+  StructBuilder crowd_peds(base, arena);
+  for (int k = 1; k <= 16; ++k) crowd_peds.Add(QbKey("crowd" + std::to_string(k)), kTypeInteger, 1);
+  const uint32_t locked = GlobalArray(base, "Preset_Musician_Profiles_Locked");
+  const uint32_t empty_word = locked && L32(base, locked + 4) == 0 ? L32(base, locked) : 0x00010000;
+  int added = 0, switched_off = 0;
+  for (const Venue& v : venues) {
+    const std::string id = v.Get("id"), zone = v.Get("zone");
+    if (id.empty() || zone.empty()) {
+      REXLOG_WARN("[imported venues] a [venue] of {} without id or zone left out", v.Get("game"));
+      continue;
+    }
+    if (std::find(off.begin(), off.end(), id) != off.end()) {
+      ++switched_off;
+      continue;
+    }
+    if (Component(base, level_zones, QbKey(id)) || Component(base, gh_zones, QbKey(zone))) {
+      REXLOG_INFO("[imported venues] {} ({}) left out: the game has a venue of that key", id, zone);
+      continue;
+    }
+    if (!fs->ResolvePath(std::string(kZonesFolder) + zone + ".pak.xen")) {
+      REXLOG_WARN("[imported venues] {} left out: its pak ZONES\\{}.pak.xen is not there", id, zone);
+      continue;
+    }
+    const std::string title = v.Get("name").empty() ? zone : v.Get("name");
+    StructBuilder entry(base, arena);
+    entry.Add(QbKey("zone"), kTypeName, QbKey(zone));
+    entry.Add(QbKey("name"), kTypeString, GuestString(base, arena, zone));
+    AddTitle(base, arena, entry, QbKey("title"), v);
+    const uint32_t params = CloneStruct(base, arena, like_struct, {},
+                                        {{QbKey("name"), kTypeString, GuestString(base, arena, zone)}});
+    if (arena.failed() || !params || !AppendComponent(base, arena, level_zones, QbKey(id), kTypeStruct,
+                                                      entry.address()) ||
+        !AppendComponent(base, arena, gh_zones, QbKey(zone), kTypeStruct, params)) {
+      REXLOG_WARN("[imported venues] no guest memory: {} and the venues after it not added", id);
+      break;
+    }
+    ids.Add(QbKey(id), kTypeInteger, 1);
+    encore_zones.Add(QbKey(zone), kTypeInteger, 1);
+    if (v.Get("visualizer") == "1") visualizer_zones.Add(QbKey(zone), kTypeInteger, 1);
+    if (!v.Get("crowd_config").empty()) {
+      crowd_configs.Add(QbKey(zone), kTypeName, QbKey(v.Get("crowd_config")));
+    }
+    by_game[v.Get("game")].push_back(&v);
+    ++added;
+    REXLOG_INFO("[imported venues] {} ({}, \"{}\") added to LevelZones and GHZones", id, zone, title);
+  }
+  // The menu's data: games in kGames' order.
+  std::vector<uint32_t> game_structs;
+  for (const auto& [game, text] : kGames) {
+    auto it = by_game.find(game);
+    if (it == by_game.end()) continue;
+    std::vector<uint32_t> venue_structs;
+    for (const Venue* v : it->second) {
+      StructBuilder e(base, arena);
+      e.Add(QbKey("id"), kTypeName, QbKey(v->Get("id")));
+      AddTitle(base, arena, e, QbKey("text"), *v);
+      venue_structs.push_back(e.address());
+    }
+    StructBuilder g(base, arena);
+    g.Add(QbKey("id"), kTypeName, QbKey(std::string("imported_venues_") + game));
+    g.Add(QbKey("text"), kTypeWideString, GuestWideString(base, arena, text));
+    g.Add(QbKey("venues"), kTypeArray, MakeStructArray(base, arena, venue_structs, empty_word));
+    game_structs.push_back(g.address());
+  }
+  StructBuilder menu(base, arena);
+  menu.Add(QbKey("wor_text"), kTypeWideString, GuestWideString(base, arena, "GH WoR"));
+  menu.Add(QbKey("games"), kTypeArray, MakeStructArray(base, arena, game_structs, empty_word));
+  if (arena.failed() || !SetGlobal(base, arena, QbKey("imported_venue_menu"), kTypeStruct, menu.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_ids"), kTypeStruct, ids.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_crowd_configs"), kTypeStruct, crowd_configs.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_encore_zones"), kTypeStruct, encore_zones.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_visualizer_zones"), kTypeStruct, visualizer_zones.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_crowd_peds"), kTypeStruct, crowd_peds.address())) {
+    REXLOG_WARN("[imported venues] the data for our scripts not made");
+    return -1;
+  }
+  if (!venues.empty()) {
+    REXLOG_INFO("[imported venues] {} of {} venues added{}", added, venues.size(),
+                switched_off ? " (" + std::to_string(switched_off) + " switched off in the launcher)" : "");
+  }
+  return added;
+}
+
+}  // namespace imported_venues
+
+// --- the depth sort's room (hooks/imported_venues.toml) -------------------------------------------------------------
+// sub_82646340 sorts a mesh's primitives by their distance (ToggleIntraMeshSorting: create_crowd_models' billboards)
+// in an array of (index, distance) entries on its stack: 7996 bytes at r1 + 96, 999 entries, in a frame of 8192
+// (GH5's own, sub_826589A8, has 12796 bytes, 1599). GH5's billboard meshes hold more: Cairo's wrote past its frame
+// and the caller's to the job thread's stack top and the game crashed at a song's load (ghwor_731). For a mesh of more
+// than 999 indices the function runs on a guest stack of the thread's own (kSortStack bytes, allocated at its first
+// use), its frame placed so that the entries past 999 go into room above it; the exits put the thread's r1 back.
+namespace {
+constexpr uint32_t kSortEntries = 999;
+constexpr uint32_t kSortStack = 128 * 1024;
+constexpr uint32_t kSortFrame = 8192;
+thread_local uint32_t t_sort_stack = 0;
+thread_local uint32_t t_sort_saved_r1 = 0;
+std::atomic<int> g_sort_logged{0};
+}  // namespace
+
+// [[midasm_hook]] 0x82646340 (sub_82646340's entry): r6 = the mesh's index count (the entries are at most that many).
+void GHWoRMeshSortRoomHook(PPCRegister& r1, PPCRegister& r6) {
+  if (r6.u32 <= kSortEntries || t_sort_saved_r1) {
+    return;
+  }
+  if (!t_sort_stack) {
+    rex::system::KernelState* kernel = rex::system::kernel_state();
+    t_sort_stack = kernel && kernel->memory() ? kernel->memory()->SystemHeapAlloc(kSortStack) : 0;
+    if (!t_sort_stack) {
+      return;
+    }
+  }
+  // Room above the frame for every entry (8 bytes each, from r1 + 96), at most most of the stack.
+  const uint32_t need = (r6.u32 * 8 + 96 + 4095) & ~4095u;
+  const uint32_t room = need > kSortFrame ? need - kSortFrame : 0;
+  if (room + kSortFrame + 16 * 1024 > kSortStack) {
+    return;   // more than the stack holds: left as the game has it
+  }
+  if (g_sort_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+    REXLOG_INFO("[imported venues] a depth sort of {} indices (past the game's 999 entries) on a stack of its own",
+                r6.u32);
+  }
+  t_sort_saved_r1 = r1.u32;
+  r1.u64 = t_sort_stack + kSortStack - room;
+}
+
+// [[midasm_hook]] 0x826466C4 and 0x82646990 (sub_82646340, after its addi r1,r1,8192): the thread's r1 back.
+void GHWoRMeshSortRoomExitHook(PPCRegister& r1) {
+  if (t_sort_saved_r1) {
+    r1.u64 = t_sort_saved_r1;
+    t_sort_saved_r1 = 0;
+  }
+}
+
+// The scene's culling job (sub_82648338, from sub_82649148 on the job workers) tests each object of type 4 or 512 on a
+// render list whose mask (+60) meets the view's (r27) through its bounds at +76 (sub_825852A8 reads the sphere at
+// [+76] + 16), and the draw submission (sub_82553208) reads [+76] + 0 for the visible ones. A GH5 / Band Hero
+// LevelObject with a render method (Neon Oasis' Z_Vegas_Stage2, rendermethod stage2; 38 such nodes in 15 venues:
+// godray, godrayonly, stage, stage2, spotlightreceiver) gets a render object of type 4 with +76 null in WoR, whose own
+// venues put a render method on level geometry only. Its mask meets none of a song's usual views; Gustavo's Star Power
+// in Neon Oasis brought one that does (ghwor_764: a read of guest 0x10). Such an object is taken as culled (the loop's
+// count of culled objects, 0x82648448): not drawn in that view, as in every other (local_docs/95).
+namespace {
+std::atomic<uint32_t> g_no_bounds{0};
+}  // namespace
+
+// [[midasm_hook]] 0x826483D4 (sub_82648338, loc_826483D4: lwz r11,60(r31)): r31 = the object, type 4 or 512; r27 =
+// the view's mask.
+bool GHWoRCullNoBoundsHook(PPCRegister& r27, PPCRegister& r31) {
+  uint8_t* base = guest_qb::GuestBase();
+  const uint32_t obj = r31.u32;
+  if (!base || !obj || !(guest_qb::L32(base, obj + 60) & r27.u32) || guest_qb::L32(base, obj + 76)) {
+    return false;
+  }
+  const uint32_t n = g_no_bounds.fetch_add(1) + 1;
+  if (n <= 4 || n % 10000 == 0) {
+    const uint32_t material = guest_qb::L32(base, obj + 48);
+    REXLOG_WARN("[imported venues] culling: an object of type {} without bounds (material {:08X}, mask {:08X}) in a "
+                "view of mask {:08X} taken as culled ({} so far)",
+                (base[obj] << 8) | base[obj + 1],
+                material && material < 0xF0000000u ? guest_qb::L32(base, material + 4) : 0,
+                guest_qb::L32(base, obj + 60), r27.u32, n);
+  }
+  return true;
+}

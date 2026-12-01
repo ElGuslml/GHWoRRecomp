@@ -14,9 +14,9 @@ address = 0x8243C1EC   # stw r10,0(r31) (sub_8243C138: r10 = r4 = the `<skeleton
 name = "GHWoRImportedDefaultAnimHook"
 registers = ["r4", "r10"]
 [[midasm_hook]]
-address = 0x82509044   # bl 0x825087C8 (sub_82508FC0, making the archive manager: r4 = its archives' room, 4)
+address = 0x82509044   # bl 0x825087C8 (sub_82508FC0, making the archive manager: r4 = its archives' room, 4; r5 its files', 10000)
 name = "GHWoRImportedArchiveRoomHook"
-registers = ["r4"]
+registers = ["r4", "r5"]
 [[midasm_hook]]
 address = 0x821CED80   # bl 0x82395820 (sub_821CED40 = CharacterProfileGetList: its 192-profile stack vector set up at r1 + 864)
 name = "GHWoRImportedProfileListHook"

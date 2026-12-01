@@ -1094,7 +1094,12 @@ uint32_t QsKey(std::string_view utf8) {
 
 std::vector<uint8_t> Lzss(std::span<const uint8_t> src, size_t size) {
   std::vector<uint8_t> out;
-  uint8_t window[4096] = {};
+  // The window starts as spaces, as Okumura's and the game's (sub_824819F8 fills it with 0x20202020): a reference
+  // into it before it is written gives 0x20, the begin token in some scripts (band_lobby_build_select_venue_submenu's
+  // loop). Zeros there made a 0x00 token, on which the game's token walk at a script's load (sub_823E4630) never
+  // advances: the game hung at its first call (local_docs/95).
+  uint8_t window[4096];
+  std::memset(window, 0x20, sizeof(window));
   size_t r = 4096 - 18, i = 0;
   uint32_t flags = 0;
   while (out.size() < size && i < src.size()) {
