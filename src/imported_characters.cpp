@@ -277,6 +277,14 @@ uint32_t Component(const uint8_t* base, uint32_t s, uint32_t key) {
 constexpr uint8_t kTypeVector = 6;
 constexpr uint8_t kTypeScript = 7;
 
+constexpr uint8_t kTypeInteger = 1;
+
+// An imported character's place in "Elige un rockero" (SetRockerMenu), from the definitions.
+struct MenuEntry {
+  uint32_t id = 0;
+  std::string name, game, group, group_name, variant;
+};
+
 // An imported character's data for our scripts (SetScriptData).
 struct ScriptAlias {
   uint32_t skeleton = 0, like_skeleton = 0;
@@ -471,7 +479,8 @@ const uint32_t kRegisterProfilesScript = 0x42B9FA1A;  // register_initial_charac
 // `aliases` gets each one's skeleton_id and its like body's (GHWoRImportedArchiveHook makes the global
 // imported_skeleton_like of them).
 int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<Character>& characters,
-                  std::vector<ScriptAlias>& aliases, std::vector<uint32_t>& profiles_out) {
+                  std::vector<ScriptAlias>& aliases, std::vector<uint32_t>& profiles_out,
+                  std::vector<MenuEntry>& menu_out) {
   const uint32_t full_body = GlobalArray(base, "CAS_Full_Body");
   const uint32_t ghrockers = GlobalArray(base, "Preset_Musician_Profiles_GHRockers");
   if (!full_body || !ghrockers) {
@@ -541,6 +550,9 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
     }
     new_bodies.push_back(body);
     new_profiles.push_back(profile);
+    menu_out.push_back({QbKey(id), ch.Get("name").empty() ? id : ch.Get("name"),
+                        ch.Get("game").empty() ? "other" : ch.Get("game"), ch.Get("group").empty() ? id : ch.Get("group"),
+                        ch.Get("group_name"), ch.Get("variant")});
     new_names.push_back(QbKey(id));
     const uint32_t like_skeleton_c = Component(base, like_body, QbKey("skeleton_id"));
     if (like_skeleton_c && !ch.Get("skeleton_id").empty()) {
@@ -664,6 +676,83 @@ bool SetScriptData(uint8_t* base, rex::memory::Memory* memory, const std::vector
          SetGlobal(base, arena, QbKey("imported_stick_offsets"), kTypeStruct, sticks.address());
 }
 
+// "Elige un rockero" by game (Gustavo's design, local_docs/87): the games in release order, GH WoR first (the game's
+// own list), only games with imported characters.
+constexpr std::pair<const char*, const char*> kGames[] = {
+    {"gh3", "GH III"},       {"gha", "GH Aerosmith"}, {"ghm", "GH Metallica"},  {"ghsh", "GH Smash Hits"},
+    {"gh5", "GH5"},          {"bh", "Band Hero"},     {"ghvh", "GH Van Halen"},
+};
+
+// The menu's data for our scripts (imported_build_rocker_games and the levels after it):
+//   imported_rocker_menu    {wor_text = "GH WoR", games = [{id, text, characters = [{id, text, first, variants =
+//                           [{id, text}]}]}]} (texts wide, as the game's fullnames are; first = the first variant's
+//                           profile, for the preview)
+//   imported_character_ids  {<profile> = 1, ...}: the GH WoR list leaves them out
+bool SetRockerMenu(uint8_t* base, rex::memory::Memory* memory, const std::vector<MenuEntry>& entries) {
+  const uint32_t size = 4096 + 512 * uint32_t(entries.size());
+  const uint32_t block = memory->SystemHeapAlloc(size);
+  if (!block) return false;
+  Arena arena(base, block, size);
+  const uint32_t locked = GlobalArray(base, "Preset_Musician_Profiles_Locked");
+  const uint32_t empty_word = locked && L32(base, locked + 4) == 0 ? L32(base, locked) : 0x00010000;
+  // Games in kGames' order, then any other in the definitions' order; characters and variants in the definitions'.
+  std::vector<std::string> games;
+  for (const auto& [id, text] : kGames) {
+    for (const MenuEntry& e : entries) {
+      if (e.game == id) {
+        games.push_back(id);
+        break;
+      }
+    }
+  }
+  for (const MenuEntry& e : entries) {
+    if (std::find(games.begin(), games.end(), e.game) == games.end()) games.push_back(e.game);
+  }
+  std::vector<uint32_t> game_structs;
+  StructBuilder ids(base, arena);
+  for (const std::string& game : games) {
+    std::vector<std::string> groups;
+    for (const MenuEntry& e : entries) {
+      if (e.game == game && std::find(groups.begin(), groups.end(), e.group) == groups.end()) groups.push_back(e.group);
+    }
+    std::vector<uint32_t> character_structs;
+    for (const std::string& group : groups) {
+      std::vector<uint32_t> variant_structs;
+      const MenuEntry* first = nullptr;
+      for (const MenuEntry& e : entries) {
+        if (e.game != game || e.group != group) continue;
+        if (!first) first = &e;
+        StructBuilder v(base, arena);
+        v.Add(QbKey("id"), kTypeName, e.id);
+        v.Add(QbKey("text"), kTypeWideString, GuestWideString(base, arena, e.variant.empty() ? e.name : e.variant));
+        variant_structs.push_back(v.address());
+        ids.Add(e.id, kTypeInteger, 1);
+      }
+      StructBuilder c(base, arena);
+      c.Add(QbKey("id"), kTypeName, QbKey(game + "_" + group));
+      c.Add(QbKey("text"), kTypeWideString, GuestWideString(base, arena, first->group_name.empty() ? group
+                                                                                                : first->group_name));
+      c.Add(QbKey("first"), kTypeName, first->id);
+      c.Add(QbKey("variants"), kTypeArray, MakeStructArray(base, arena, variant_structs, empty_word));
+      character_structs.push_back(c.address());
+    }
+    std::string text = game;
+    for (const auto& [id, name] : kGames) {
+      if (game == id) text = name;
+    }
+    StructBuilder g(base, arena);
+    g.Add(QbKey("id"), kTypeName, QbKey(game));
+    g.Add(QbKey("text"), kTypeWideString, GuestWideString(base, arena, text));
+    g.Add(QbKey("characters"), kTypeArray, MakeStructArray(base, arena, character_structs, empty_word));
+    game_structs.push_back(g.address());
+  }
+  StructBuilder menu(base, arena);
+  menu.Add(QbKey("wor_text"), kTypeWideString, GuestWideString(base, arena, "GH WoR"));
+  menu.Add(QbKey("games"), kTypeArray, MakeStructArray(base, arena, game_structs, empty_word));
+  return !arena.failed() && SetGlobal(base, arena, QbKey("imported_rocker_menu"), kTypeStruct, menu.address()) &&
+         SetGlobal(base, arena, QbKey("imported_character_ids"), kTypeStruct, ids.address());
+}
+
 // Our compiled scripts into the game's globals: the count put in, -1 for a damaged file; `loaded` gets their keys.
 int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory::Memory* memory,
                 std::vector<uint32_t>& loaded) {
@@ -744,14 +833,15 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
   const std::vector<Character> characters = ReadDefinitions(fs);
   std::vector<ScriptAlias> aliases;
   std::vector<uint32_t> profiles;
+  std::vector<MenuEntry> menu;
   if (characters.empty()) {
     REXLOG_INFO("[imported characters] no definitions ({}): the archive's pieces only", kDefinitionsFile);
   } else {
-    const int added = AddCharacters(base, kernel->memory(), characters, aliases, profiles);
+    const int added = AddCharacters(base, kernel->memory(), characters, aliases, profiles, menu);
     REXLOG_INFO("[imported characters] {} of {} characters added to CAS_Full_Body and imported_profiles_1..{}", added,
                 characters.size(), kProfileArrays);
   }
-  if (!SetScriptData(base, kernel->memory(), aliases, profiles)) {
+  if (!SetScriptData(base, kernel->memory(), aliases, profiles) || !SetRockerMenu(base, kernel->memory(), menu)) {
     REXLOG_WARN("[imported characters] the data for our scripts not made: our scripts not loaded");
     return;
   }
