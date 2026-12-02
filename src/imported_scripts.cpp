@@ -319,7 +319,12 @@ void PatchTransitionSelect(Text& t) {
            "if NOT InInternetMode\n"
            "    if StructureContains structure = $imported_venue_encore_zones <next_zone>\n"
            "        if NOT ( $encore_transitioned_played = true )\n"
-           "            Change struct{current_transition=encore}\n"
+           "            // ghwor_imported_encore_intro = false: the stage as after the encore from the first song.\n"
+           "            if ( $imported_venue_encore_intro = 1 )\n"
+           "                Change struct{current_transition=encore}\n"
+           "            else\n"
+           "                Change struct{current_transition=restartencore}\n"
+           "            endif\n"
            "            return\n"
            "        endif\n"
            "    endif\n"
@@ -450,6 +455,77 @@ void PatchBgViewport(Text& t) {
            "endif");
 }
 
+// The encore's sound (local_docs/95, "The encores' sounds"). GH5's and Band Hero's Preload_Encore_Event_Stream
+// preloads the zone's "<zone>_encore" stream (5.1) and Start_Preloaded_Encore_Event_Stream (our common encore steps,
+// at 100 ms) plays it on the Encore_Events buss; WoR's preloads its rocker's transformation stream instead, so an
+// imported encore was silent. For a zone of imported_venue_encore_streams: the pack's banks loaded the first time
+// (LoadFSB, as guitar_startup_spawned loads the game's own), then GH5's preload, its wait bounded (a stream that never
+// comes must not hold the transition).
+constexpr std::string_view kPreloadEncore = R"qb(// Imported venues (src/imported_venues.cpp): the encore's sound of the venue's own game.
+GetPakManCurrentName struct{map=zones}
+FormatText checksumname = imported_zone "%s" s = <pakname>
+if StructureContains structure = $imported_venue_encore_streams <imported_zone>
+    if ( $imported_encore_banks_loaded = 0 )
+        Change struct{imported_encore_banks_loaded=1}
+        GetArraySize struct{$imported_encore_banks}
+        if ( <array_size> > 0 )
+            imported_bank = 0
+            begin
+                LoadFSB filename = ( $imported_encore_banks [ <imported_bank> ] ) numstreams = 1
+                imported_bank = ( <imported_bank> + 1 )
+            repeat <array_size>
+        endif
+    endif
+    if NOT ( $encore_event_stream_id = none )
+        StopSound unique_id = ( $encore_event_stream_id )
+        Change struct{encore_event_stream_id=none}
+    endif
+    FormatText checksumname = encore_stream_name "%s_encore" s = <pakname> AddToStringLookup = true
+    PreLoadStream <encore_stream_name>
+    if GotParam struct{unique_id}
+        Change encore_event_stream_id = <unique_id>
+        imported_wait = 0
+        begin
+            if PreLoadStreamDone <unique_id>
+                break
+            endif
+            if ( <imported_wait> > 600 )
+                break
+            endif
+            imported_wait = ( <imported_wait> + 1 )
+            wait struct{1,gameframe}
+        repeat
+    endif
+    return
+endif)qb";
+
+void PatchPreloadEncore(Text& t) {
+  constexpr std::string_view kCrowd = "SpawnScriptNow struct{audio_change_crowd_to_celeb_state,params={celeb_state=encore}}";
+  t.Insert(Need(t.Find(kCrowd), kCrowd), kPreloadEncore);
+}
+
+// An imported venue's LUT can live in its zone's pak (Band Hero's all, GH5's that WoR lacks: luts.py), and a screen
+// effect keeps the texture it was given: once the zone went, the next frame's tone map bound freed memory (a crash in
+// SetTexture, stage 7, from the composite's sub_8263F658, entering a song in another venue after a Band Hero one;
+// ghwor_863). Band Hero's Zones_PakMan_DeInit first puts the tone map back on the default LUT, which lives in
+// z_in_game (LightShow_DisableToneMap); WoR's never needed to. Ours does it for an imported zone, on the gameplay
+// viewport and the band lobby's four (where Venue_ScreenFX also runs), with WoR's own ApplyVenueToneMap_Default. A
+// texture is found by its name and the zone's own copy came first: Band Hero's zones carry one of lut_default, which
+// the converter renames (luts.py's rename_shared_luts), so the name finds z_in_game's.
+constexpr std::string_view kPakManDeInit = R"qb(// Imported venues (src/imported_venues.cpp): its LUT may live in the zone's pak: WoR's back before the zone goes.
+if StructureContains structure = $imported_venue_zones <pak_name>
+    imported_reset_tone_map viewport = bg_viewport
+    imported_reset_tone_map viewport = band_viewport_0
+    imported_reset_tone_map viewport = band_viewport_1
+    imported_reset_tone_map viewport = band_viewport_2
+    imported_reset_tone_map viewport = band_viewport_3
+endif)qb";
+
+void PatchPakManDeInit(Text& t) {
+  constexpr std::string_view kZoneName = "zone_name = <pak_name>";
+  t.Insert(Need(t.Find(kZoneName), kZoneName), kPakManDeInit);
+}
+
 struct Patcher {
   std::string_view name;
   void (*patch)(Text&);
@@ -474,6 +550,8 @@ constexpr Patcher kPatchers[] = {
     {"create_visualizer", PatchCreateVisualizer},
     {"Venue_ScreenFX", PatchScreenFx},
     {"enable_bg_viewport_properties", PatchBgViewport},
+    {"Preload_Encore_Event_Stream", PatchPreloadEncore},
+    {"Zones_PakMan_DeInit", PatchPakManDeInit},
 };
 
 // "Elige un rockero" by game (local_docs/87 "The rocker menu by game"): the games (GH WoR first, its list the game's
@@ -1041,6 +1119,16 @@ endif
 AddParam structure_name = submenu_states name = <list_menu> value = <state>
 Change band_lobby_submenu_states = <submenu_states>
 band_lobby_change_menu action = Forward menu = <list_menu> player = <player> submenu_index = <submenu_index>
+endscript
+
+// A viewport's tone map back on WoR's own LUT (lut_default, in z_in_game), as Band Hero's LightShow_DisableToneMap puts
+// it back before a zone goes (called by our Zones_PakMan_DeInit).
+script imported_reset_tone_map
+if ViewportExists id = <viewport>
+    if ScreenFX_FXInstanceExists viewport = <viewport> name = Tone_Map
+        ApplyVenueToneMap_Default viewport = <viewport>
+    endif
+endif
 endscript
 )qb";
 

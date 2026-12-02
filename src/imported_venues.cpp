@@ -17,6 +17,8 @@
 //     visualizer  1: its screens show the visualizer in its own game (that game's venues_requiring_visualizer)
 //     tone_map    its own game's tone map LUT ("tex\LUTs\lut_desat_gritty_warmHi_coolLo_dnc.dds"), in WoR's z_in_game or in
 //            the zone's pak (a .tex of the converter's when WoR lacks it)
+//     encore_stream  1: its game's encore sound, the 5.1 stream "<zone>_encore", is in the pack's
+//            files\data\streams\imported_encores_<game>.fsb.xen (with its index, .dat.xen)
 // The pak has the zone's 2D crowd as WoR names it, <zone>_2D_crowd_models (GH5's <zone>_crowd_models), in a QB file of
 // its own. At the start, from the imported characters' hook at LoadArchive (src/imported_characters.cpp; before
 // memory_create_zone_maps makes the zones' map from GHZones), each venue whose pak is there gets:
@@ -38,6 +40,10 @@
 //   imported_venue_tone_maps  {<zone> = "<LUT>", ...}: our Venue_ScreenFX applies it (WoR's gives lut_default), run
 //                        also from enable_bg_viewport_properties as GH5 does (imported_screen_fx_applied: 1 after an
 //                        imported venue's, so the next WoR venue gets WoR's own back)
+//   imported_venue_encore_streams  {<zone> = 1, ...}: our Preload_Encore_Event_Stream preloads "<zone>_encore" (GH5's
+//                        and Band Hero's name) for it; WoR's preloads its rocker's transformation
+//   imported_encore_banks  ["streams/imported_encores_<game>", ...]: the banks there are, loaded (LoadFSB) the first
+//                        time one is needed (imported_encore_banks_loaded: 0, then 1)
 //   imported_crowd_peds  {crowd1 = 1 .. crowd16 = 1}: our create_crowd_models makes g_crowd_members the config's
 //                        2D peds (crowd1..crowdN) and the 3D crowd's members (crowd_control animates that list; WoR's
 //                        lists 4 2D peds, and GH5's config's peds 5-8 stood in their bind pose)
@@ -72,6 +78,11 @@ REXCVAR_DEFINE_BOOL(ghwor_imported_venues, true, "GHWoR",
                     "imported_venues_<game>.txt and their zone paks): the band lobby's venue menu lists them by game. "
                     "false = not loaded");
 
+REXCVAR_DEFINE_BOOL(ghwor_imported_encore_intro, true, "GHWoR",
+                    "An imported venue plays its encore transition (its own game's animation) at its first song; "
+                    "false = it starts with its stage as after the encore (restartencore, the transition GH5 plays "
+                    "for a song after the encore)");
+
 REXCVAR_DEFINE_STRING(imported_venues_off, "", "GHWoR",
                       "The imported venues left out of the game (the launcher's switches): their ids in the "
                       "definitions (load_z_vegas, ...), separated by |");
@@ -88,6 +99,7 @@ constexpr std::pair<const char*, const char*> kGames[] = {
 };
 
 constexpr char kZonesFolder[] = "game:\\data\\zones\\";
+constexpr char kStreamsFolder[] = "game:\\data\\streams\\";
 // The WoR zone whose GHZones entry ours copy (Common_GH_Zone_Params: every stage of the game's has those budgets).
 constexpr char kLikeZone[] = "Z_PunkStage";
 
@@ -210,6 +222,7 @@ int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory:
   StructBuilder visualizer_zones(base, arena);
   StructBuilder zones(base, arena);
   StructBuilder tone_maps(base, arena);
+  StructBuilder encore_streams(base, arena);
   // The 2D crowd's peds by name (crowd1 .. crowd16) for our create_crowd_models' rebuild of g_crowd_members
   // (imported_crowd_members_update): crowd_control animates the members of that list, WoR's 4 2D peds (crowd1..crowd4)
   // and its 3D crowd's; a config of 8 (GH5's) left crowd5..crowd8 in their bind pose. (g_crowd_members itself is not
@@ -254,6 +267,7 @@ int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory:
     encore_zones.Add(QbKey(zone), kTypeInteger, 1);
     if (v.Get("visualizer") == "1") visualizer_zones.Add(QbKey(zone), kTypeInteger, 1);
     zones.Add(QbKey(zone), kTypeInteger, 1);
+    if (v.Get("encore_stream") == "1") encore_streams.Add(QbKey(zone), kTypeInteger, 1);
     if (!v.Get("tone_map").empty()) {
       tone_maps.Add(QbKey(zone), kTypeString, GuestString(base, arena, v.Get("tone_map")));
     }
@@ -263,6 +277,17 @@ int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory:
     by_game[v.Get("game")].push_back(&v);
     ++added;
     REXLOG_INFO("[imported venues] {} ({}, \"{}\") added to LevelZones and GHZones", id, zone, title);
+  }
+  // The encores' sounds' banks there are (the converter's files\data\streams\imported_encores_<game>), for our
+  // Preload_Encore_Event_Stream's LoadFSB (as guitar_startup_spawned loads the game's own: "streams/sixchannelfiles").
+  std::vector<uint32_t> banks;
+  for (const auto& [game, text] : kGames) {
+    const std::string bank = std::string("imported_encores_") + game;
+    if (by_game.count(game) && fs->ResolvePath(std::string(kStreamsFolder) + bank + ".fsb.xen") &&
+        fs->ResolvePath(std::string(kStreamsFolder) + bank + ".dat.xen")) {
+      banks.push_back(GuestString(base, arena, "streams/" + bank));
+      REXLOG_INFO("[imported venues] the encores' sounds of {}: streams\\{}", text, bank);
+    }
   }
   // The menu's data: games in kGames' order.
   std::vector<uint32_t> game_structs;
@@ -319,6 +344,12 @@ int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory:
       !SetGlobal(base, arena, QbKey("imported_venue_zones"), kTypeStruct, zones.address()) ||
       !SetGlobal(base, arena, QbKey("imported_venue_tone_maps"), kTypeStruct, tone_maps.address()) ||
       !SetGlobal(base, arena, QbKey("imported_screen_fx_applied"), kTypeInteger, 0) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_encore_streams"), kTypeStruct, encore_streams.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_encore_banks"), kTypeArray,
+                 MakeArray(base, arena, kTypeString, banks, empty_word)) ||
+      !SetGlobal(base, arena, QbKey("imported_encore_banks_loaded"), kTypeInteger, 0) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_encore_intro"), kTypeInteger,
+                 REXCVAR_GET(ghwor_imported_encore_intro) ? 1 : 0) ||
       !SetGlobal(base, arena, QbKey("imported_crowd_peds"), kTypeStruct, crowd_peds.address())) {
     REXLOG_WARN("[imported venues] the data for our scripts not made");
     return -1;

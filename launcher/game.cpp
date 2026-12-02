@@ -35,6 +35,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Sustain sparks", "The sparks on the strike line while you hold a long note.",
           "Open note and kick wave", "The wave across the highway on an open note or a kick.",
           "Infinite front-end", "HOPOs and taps fretted early count as they reach the window.",
+          "Imported venues' encore animation", "Their encore at the first song, as in their own game.",
       },
       .toggle_help = {
           "The halo of light around the stage's lights, the pyrotechnics and the brightest surfaces. Off, the image is sharper and flatter.",
@@ -57,6 +58,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "On, as on the console, sparks fly from the strike line for as long as you hold a sustained note, and a bass's open sustains glow across the highway. Off, neither shows; the note, its points and the whammy do not change.",
           "On, as on the console, hitting an open note (or a kick on the drums) sends a wave of light across the strike line. Off, the wave is not drawn.",
           "As in Clone Hero and YARG: hold the fret of a hammer-on, pull-off or tap note before it reaches the strike line and it counts as soon as it enters the hit window, without pressing it again at the right moment. The rest is the game's own: a hammer-on still needs the note before it hit, a strummed note still needs its strum, and a missed note or a strum without a note clears it, so after a miss you fret again. Off, as on the console, the fret must be pressed while the note is inside the window.",
+          "The venues imported from GH5 and Band Hero play their encore stage's animation, with its sound, at their first song, as in their own game's career: the stage changes in front of you before the song starts. Off, the stage is already as after the encore from the first song and the song starts with the usual short intro; the encore's sound is not played.",
       },
       .choices = {
           "Highway scale", "The note highway's size when you play alone.",
@@ -113,6 +115,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Sustain-Funken", "Die Funken an der Schlaglinie, solange du eine lange Note hältst.",
           "Welle bei offenen Noten und Bassdrum", "Die Welle über den Highway bei einer offenen Note oder der Bassdrum.",
           "Unendliches Front-End", "Früh gegriffene HOPOs und Taps zählen, sobald sie ins Fenster kommen.",
+          "Zugabe-Animation importierter Bühnen", "Ihre Zugabe beim ersten Song, wie in ihrem eigenen Spiel.",
       },
       .toggle_help = {
           "Der Lichtschein um die Bühnenlichter, die Pyrotechnik und die hellsten Flächen. Aus wirkt das Bild schärfer und flacher.",
@@ -135,6 +138,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Ein, wie auf der Konsole: solange du eine lange Note hältst, sprühen Funken von der Schlaglinie, und die offenen Sustains des Basses leuchten über den Highway. Aus: beides wird nicht gezeigt; die Note, ihre Punkte und der Whammy-Hebel ändern sich nicht.",
           "Ein, wie auf der Konsole: eine offene Note (oder die Bassdrum am Schlagzeug) schickt eine Lichtwelle über die Schlaglinie. Aus: die Welle wird nicht gezeichnet.",
           "Wie in Clone Hero und YARG: Greifst du den Bund einer Hammer-on-, Pull-off- oder Tap-Note, bevor sie die Schlaglinie erreicht, zählt sie, sobald sie ins Trefferfenster kommt, ohne dass du im richtigen Moment erneut drücken musst. Der Rest bleibt wie im Spiel: ein Hammer-on braucht weiterhin die getroffene Note davor, eine Anschlagnote ihren Anschlag, und eine verpasste Note oder ein Anschlag ohne Note löscht es, nach einem Fehler greifst du neu. Aus, wie auf der Konsole, muss der Bund gedrückt werden, während die Note im Fenster ist.",
+          "Die aus GH5 und Band Hero importierten Auftrittsorte spielen beim ersten Song die Animation ihrer Zugabe-Bühne mit ihrem Sound, wie in der Karriere ihres Spiels: Die Bühne verwandelt sich vor dir, bevor der Song beginnt. Aus: Die Bühne ist schon ab dem ersten Song wie nach der Zugabe, und der Song beginnt mit dem üblichen kurzen Intro; der Sound der Zugabe wird nicht gespielt.",
       },
       .choices = {
           "Notenbahn-Größe", "Die Größe der Notenbahn, wenn du allein spielst.",
@@ -191,6 +195,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Étincelles des notes tenues", "Les étincelles sur la ligne de frappe pendant une note longue.",
           "Onde des notes ouvertes et de la grosse caisse", "L'onde sur l'autoroute à une note ouverte ou à la grosse caisse.",
           "Front-end infini", "Les HOPO et les taps frettés en avance comptent dès qu'ils entrent dans la fenêtre.",
+          "Animation du rappel des salles importées", "Leur rappel à la première chanson, comme dans leur jeu.",
       },
       .toggle_help = {
           "Le halo autour des lumières de la scène, de la pyrotechnie et des surfaces les plus claires. Désactivé, l'image est plus nette et plus plate.",
@@ -213,6 +218,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Activé, comme sur la console, des étincelles jaillissent de la ligne de frappe tant que vous tenez une note longue, et les notes ouvertes tenues de la basse brillent sur l'autoroute. Désactivé, rien de cela ; la note, ses points et le vibrato ne changent pas.",
           "Activé, comme sur la console, une note ouverte (ou la grosse caisse à la batterie) envoie une onde de lumière sur la ligne de frappe. Désactivé, l'onde n'est pas dessinée.",
           "Comme dans Clone Hero et YARG : appuyez sur la frette d'une note hammer-on, pull-off ou tap avant qu'elle n'atteigne la ligne de frappe, et elle compte dès qu'elle entre dans la fenêtre de frappe, sans réappuyer au bon moment. Le reste est celui du jeu : un hammer-on demande toujours la note précédente touchée, une note grattée son grattement, et une note ratée ou un grattement sans note l'efface, donc après une erreur vous frettez de nouveau. Désactivé, comme sur la console, la frette doit être pressée pendant que la note est dans la fenêtre.",
+          "Les salles importées de GH5 et de Band Hero jouent l'animation de leur scène de rappel, avec son son, à la première chanson, comme dans la carrière de leur jeu : la scène se transforme devant vous avant le début de la chanson. Désactivé, la scène est déjà telle qu'après le rappel dès la première chanson et la chanson commence par l'intro courte habituelle ; le son du rappel n'est pas joué.",
       },
       .choices = {
           "Taille de la piste", "La taille de la piste de notes quand vous jouez seul.",
@@ -270,6 +276,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Chispas de las notas largas", "Las chispas en la línea de golpe mientras mantienes una nota larga.",
           "Onda de la nota abierta y del bombo", "La onda sobre el highway al tocar una nota abierta o el bombo.",
           "Infinite front-end", "Los HOPO y taps presionados antes cuentan al entrar en la ventana.",
+          "Animación del encore de las salas importadas", "Su encore en la primera canción, como en su juego.",
       },
       .toggle_help = {
           "El halo de luz alrededor de las luces del escenario, la pirotecnia y las superficies más brillantes. Desactivado, la imagen se ve más nítida y plana.",
@@ -292,6 +299,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Activado, como en la consola, saltan chispas de la línea de golpe mientras mantienes una nota larga, y las notas abiertas largas del bajo brillan sobre el highway. Desactivado, no se ve ninguna de las dos; la nota, sus puntos y el whammy no cambian.",
           "Activado, como en la consola, una nota abierta (o el bombo en la batería) lanza una onda de luz sobre la línea de golpe. Desactivado, la onda no se dibuja.",
           "Como en Clone Hero y YARG: si mantienes el traste de una nota hammer-on, pull-off o tap antes de que llegue a la línea de golpe, cuenta en cuanto entra en la ventana de acierto, sin volver a presionarlo en el momento justo. Lo demás es del juego: un hammer-on sigue necesitando la nota anterior acertada, una nota rasgueada su rasgueo, y una nota fallada o un rasgueo sin nota lo borra, así que después de fallar vuelves a presionar. Desactivado, como en la consola, el traste se presiona mientras la nota está dentro de la ventana.",
+          "Las salas importadas de GH5 y Band Hero reproducen la animación de su escenario de encore, con su sonido, en la primera canción, como en la carrera de su juego: el escenario cambia frente a ti antes de que empiece la canción. Desactivada, el escenario ya está como después del encore desde la primera canción y la canción empieza con la intro corta de siempre; el sonido del encore no se reproduce.",
       },
       .choices = {
           "Escala del highway", "El tamaño del highway de notas cuando tocas solo.",
@@ -348,6 +356,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Scintille delle note lunghe", "Le scintille sulla linea di battuta mentre tieni una nota lunga.",
           "Onda delle note aperte e della cassa", "L'onda sull'autostrada a una nota aperta o alla cassa.",
           "Front-end infinito", "HOPO e tap premuti in anticipo contano quando entrano nella finestra.",
+          "Animazione del bis dei locali importati", "Il loro bis alla prima canzone, come nel loro gioco.",
       },
       .toggle_help = {
           "L'alone di luce attorno alle luci del palco, alla pirotecnica e alle superfici più luminose. Disattivato, l'immagine è più nitida e piatta.",
@@ -370,6 +379,7 @@ const GameTexts& GameTextsFor(uint32_t language) {
           "Attivato, come sulla console, dalla linea di battuta escono scintille finché tieni una nota lunga, e le note aperte lunghe del basso brillano sull'autostrada. Disattivato, non si vede nessuna delle due; la nota, i suoi punti e la leva whammy non cambiano.",
           "Attivato, come sulla console, una nota aperta (o la cassa alla batteria) manda un'onda di luce sulla linea di battuta. Disattivato, l'onda non viene disegnata.",
           "Come in Clone Hero e YARG: se tieni il tasto di una nota hammer-on, pull-off o tap prima che arrivi alla linea di battuta, conta appena entra nella finestra di colpo, senza premerlo di nuovo al momento giusto. Il resto è del gioco: un hammer-on richiede sempre la nota prima colpita, una nota pennata la sua pennata, e una nota mancata o una pennata senza nota lo cancella, quindi dopo un errore premi di nuovo. Disattivato, come sulla console, il tasto va premuto mentre la nota è nella finestra.",
+          "I locali importati da GH5 e Band Hero riproducono l'animazione del palco del bis, con il suo suono, alla prima canzone, come nella carriera del loro gioco: il palco si trasforma davanti a te prima che inizi la canzone. Disattivata, il palco è già come dopo il bis dalla prima canzone e la canzone inizia con la solita intro breve; il suono del bis non viene riprodotto.",
       },
       .choices = {
           "Dimensione della pista", "La dimensione della pista delle note quando suoni da solo.",

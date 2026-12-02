@@ -212,7 +212,9 @@ inline constexpr std::array<Language, 5> kLanguages{{
 //   wave.
 // - Launcher 3.38: Mods > Gameplay's infinite front-end, off as on the console (src/gameplay.cpp): HOPOs and taps
 //   fretted early count as they enter the hit window, as in Clone Hero and YARG.
-inline constexpr std::array<Toggle, 20> kToggles{{
+// - Mods > Stage: the imported venues' (GH5's, Band Hero's) encore animation at their first song, on as in their own
+//   game's career (src/imported_venues.cpp, local_docs/95); off, their stage as after the encore from the start.
+inline constexpr std::array<Toggle, 21> kToggles{{
     {"ghwor_fx_bloom", true, ToggleGroup::kScreenEffects},
     {"ghwor_fx_depth_of_field", true, ToggleGroup::kScreenEffects},
     {"ghwor_fx_color", true, ToggleGroup::kScreenEffects},
@@ -233,6 +235,7 @@ inline constexpr std::array<Toggle, 20> kToggles{{
     {"ghwor_fx_sustain", true, ToggleGroup::kModsNoteEffects},
     {"ghwor_fx_open_note", true, ToggleGroup::kModsNoteEffects},
     {"ghwor_infinite_front_end", false, ToggleGroup::kModsGameplay},
+    {"ghwor_imported_encore_intro", true, ToggleGroup::kModsStage},
 }};
 
 // Rows of the game's own with several values (game_types.h's Choice, launcher 3.29): Mods > Highway, the note
