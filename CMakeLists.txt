@@ -65,6 +65,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GHWOR_SOURCES_
 # Sources
 set(GHWOR_SOURCES
     src/camera_cuts.cpp
+    src/cloth_step.cpp
     src/debug_menu.cpp
     src/controller_layout.cpp
     src/drums.cpp
@@ -72,6 +73,10 @@ set(GHWOR_SOURCES
     src/framerate.cpp
     src/gameplay.cpp
     src/highway_images.cpp
+    src/guest_qb.cpp
+    src/imported_characters.cpp
+    src/imported_scripts.cpp
+    src/imported_venues.cpp
     src/intro.cpp
     src/keyboard.cpp
     src/lighting_job.cpp
@@ -84,6 +89,7 @@ set(GHWOR_SOURCES
     src/online_text.cpp
     src/options.cpp
     src/players.cpp
+    src/qb_script.cpp
     src/quit_prompt.cpp
     src/screen_fx.cpp
     src/script_globals.cpp

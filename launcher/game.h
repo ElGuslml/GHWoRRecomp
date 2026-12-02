@@ -316,6 +316,11 @@ inline constexpr DlcRule kDlcRule{.manifest_prefix = "cmanifest_",
 // game_data_overlays).
 inline constexpr bool kHasModPacks = true;
 
+// The Mods tab's Characters section (RecompLauncher next, character_import.h; local_docs/87 and 89): GH III's cast
+// imported from the player's own copy (GH III Recomp installed, its disc image or a folder) as Mods\imported-gh3; the
+// game registers its archive (src/imported_characters.cpp) and leaves out the characters of imported_characters_off.
+inline constexpr bool kCharacterImport = true;
+
 // NativeXRenderer's pipeline list (its D129, pipelines.h): Play first runs the game's --native_x_renderer_prepare_pipelines
 // ("Compiling shaders") when the executable, the list (<TITLEID>.pipelines.list beside it) or the graphics driver
 // changed since the last time. On when the game's NativeXRenderer profile names its shader files.

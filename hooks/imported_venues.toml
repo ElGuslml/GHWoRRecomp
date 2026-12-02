@@ -1,0 +1,25 @@
+# Venues imported from other Guitar Hero games (src/imported_venues.cpp; local_docs/95).
+# sub_82646340 depth-sorts a mesh's primitives (ToggleIntraMeshSorting: the 2D crowd's billboards) through a buffer on
+# its stack of 999 entries (GH5's own, sub_826589A8, 1599); GH5's billboard meshes hold more and wrote past it (Cairo
+# crashed at a song's load). For such a mesh the function runs on a stack of the thread's own with room above its frame.
+[[midasm_hook]]
+address = 0x82646340   # mflr r12 (sub_82646340's entry: r6 = the mesh's index count)
+name = "GHWoRMeshSortRoomHook"
+registers = ["r1", "r6"]
+[[midasm_hook]]
+address = 0x826466C4   # addi r1,r1,8192 (an exit)
+name = "GHWoRMeshSortRoomExitHook"
+registers = ["r1"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82646990   # addi r1,r1,8192 (the other exit)
+name = "GHWoRMeshSortRoomExitHook"
+registers = ["r1"]
+after_instruction = true
+# The scene's culling job: an object of type 4 or 512 in the view's mask without bounds (+76 null: a GH5 / Band Hero
+# LevelObject with a render method) is taken as culled (Neon Oasis crashed at a Star Power on one; local_docs/95).
+[[midasm_hook]]
+address = 0x826483D4   # lwz r11,60(r31) (sub_82648338: r31 = the object, type 4 or 512; its test reads [+76] + 16)
+name = "GHWoRCullNoBoundsHook"
+registers = ["r27", "r31"]
+jump_address_on_true = 0x82648448   # addi r26,r26,1 (counted as culled)
