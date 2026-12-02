@@ -15,6 +15,8 @@
 //     crowd_config  the impostor crowd's layout its billboards were made for, a config WoR holds
 //            (crowd_config_nojiggle_2x_1536_xenon for GH5's and Band Hero's: 8 peds; WoR's own is 4)
 //     visualizer  1: its screens show the visualizer in its own game (that game's venues_requiring_visualizer)
+//     tone_map    its own game's tone map LUT ("tex\LUTs\lut_desat_gritty_warmHi_coolLo_dnc.dds"), in WoR's z_in_game or in
+//            the zone's pak (a .tex of the converter's when WoR lacks it)
 // The pak has the zone's 2D crowd as WoR names it, <zone>_2D_crowd_models (GH5's <zone>_crowd_models), in a QB file of
 // its own. At the start, from the imported characters' hook at LoadArchive (src/imported_characters.cpp; before
 // memory_create_zone_maps makes the zones' map from GHZones), each venue whose pak is there gets:
@@ -24,11 +26,18 @@
 //   imported_venue_ids   {<id> = 1, ...}: is_venue_unlocked says unlocked (no tag of theirs in the save)
 //   imported_venue_menu  {wor_text = "GH WoR", games = [{id, text, venues = [{id, text}]}]}: the venue menu by game
 //   imported_venue_crowd_configs  {<zone> = <crowd_config>, ...}: create_crowd_models' layout for the zone
-//   imported_venue_encore_zones  {<zone> = 1, ...}: the venue plays with its encore stage, as GH5 has it after an encore
+//   imported_venue_encore_zones  {<zone> = 1, ...}: the venue plays its encore transition at its first song, then its
+//                        encore stage (restartencore), as GH5 after an encore
+//   imported_common_encore_transition  GH5's Common_Encore_Transition, its encore's common steps (WoR's ends the song)
 //   imported_venue_visualizer_zones  {<zone> = 1, ...}: create_visualizer keeps the visualizer for it (WoR's own list,
 //                        venues_requiring_visualizer, names WoR's zones only), drawn into the zone's
 //                        OG_visualizer.dds as in its own game
 //                        (every imported venue for now; a normal / encore choice is to come)
+//   imported_venue_zones  {<zone> = 1, ...}: every imported venue's zone; our Venue_ScreenFX leaves WoR's godray off
+//                        for them (GH5 and Band Hero never turn it on)
+//   imported_venue_tone_maps  {<zone> = "<LUT>", ...}: our Venue_ScreenFX applies it (WoR's gives lut_default), run
+//                        also from enable_bg_viewport_properties as GH5 does (imported_screen_fx_applied: 1 after an
+//                        imported venue's, so the next WoR venue gets WoR's own back)
 //   imported_crowd_peds  {crowd1 = 1 .. crowd16 = 1}: our create_crowd_models makes g_crowd_members the config's
 //                        2D peds (crowd1..crowdN) and the 3D crowd's members (crowd_control animates that list; WoR's
 //                        lists 4 2D peds, and GH5's config's peds 5-8 stood in their bind pose)
@@ -199,6 +208,8 @@ int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory:
   // encore stage is to come (local_docs/95).
   StructBuilder encore_zones(base, arena);
   StructBuilder visualizer_zones(base, arena);
+  StructBuilder zones(base, arena);
+  StructBuilder tone_maps(base, arena);
   // The 2D crowd's peds by name (crowd1 .. crowd16) for our create_crowd_models' rebuild of g_crowd_members
   // (imported_crowd_members_update): crowd_control animates the members of that list, WoR's 4 2D peds (crowd1..crowd4)
   // and its 3D crowd's; a config of 8 (GH5's) left crowd5..crowd8 in their bind pose. (g_crowd_members itself is not
@@ -242,6 +253,10 @@ int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory:
     ids.Add(QbKey(id), kTypeInteger, 1);
     encore_zones.Add(QbKey(zone), kTypeInteger, 1);
     if (v.Get("visualizer") == "1") visualizer_zones.Add(QbKey(zone), kTypeInteger, 1);
+    zones.Add(QbKey(zone), kTypeInteger, 1);
+    if (!v.Get("tone_map").empty()) {
+      tone_maps.Add(QbKey(zone), kTypeString, GuestString(base, arena, v.Get("tone_map")));
+    }
     if (!v.Get("crowd_config").empty()) {
       crowd_configs.Add(QbKey(zone), kTypeName, QbKey(v.Get("crowd_config")));
     }
@@ -270,11 +285,40 @@ int Register(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory:
   StructBuilder menu(base, arena);
   menu.Add(QbKey("wor_text"), kTypeWideString, GuestWideString(base, arena, "GH WoR"));
   menu.Add(QbKey("games"), kTypeArray, MakeStructArray(base, arena, game_structs, empty_word));
+  // GH5's Common_Encore_Transition, the encore transition's common steps (the encore cameras, play_intro, which brings
+  // the highway in, the encore's crowd stream), for our Transition_GetProps in an imported venue with its encore
+  // stage: WoR's own is its career transformations' (a moments camera, no play_intro, and EndWithScript =
+  // end_song_after_transformation, which ends the song).
+  auto step = [&](uint32_t time, const char* scr, uint32_t params) {
+    StructBuilder e(base, arena);
+    e.Add(QbKey("time"), kTypeInteger, time);
+    e.Add(QbKey("scr"), kTypeName, QbKey(scr));
+    if (params) e.Add(QbKey("params"), kTypeStruct, params);
+    return e.address();
+  };
+  StructBuilder idle(base, arena);
+  idle.Add(QbKey("anim"), kTypeName, QbKey("idle"));
+  StructBuilder cut(base, arena);
+  cut.Add(QbKey("prefix"), kTypeString, GuestString(base, arena, "cameras_encore"));
+  cut.Add(0, kTypeName, QbKey("changenow"));
+  StructBuilder no_params(base, arena);
+  const std::vector<uint32_t> encore_steps = {
+      step(0, "Crowd_AllPlayAnim", idle.address()), step(0, "Transition_StopRendering", 0),
+      step(0, "Transition_CameraCut", cut.address()), step(0, "play_intro", no_params.address()),
+      step(100, "Start_Preloaded_Encore_Event_Stream", 0), step(100, "Transition_StartRendering", 0)};
+  StructBuilder common_encore(base, arena);
+  common_encore.Add(QbKey("ScriptTable"), kTypeArray, MakeStructArray(base, arena, encore_steps, empty_word));
+  common_encore.Add(0, kTypeName, QbKey("EndWithDefaultCamera"));
+  common_encore.Add(0, kTypeName, QbKey("SyncWithNoteCameras"));
   if (arena.failed() || !SetGlobal(base, arena, QbKey("imported_venue_menu"), kTypeStruct, menu.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_common_encore_transition"), kTypeStruct, common_encore.address()) ||
       !SetGlobal(base, arena, QbKey("imported_venue_ids"), kTypeStruct, ids.address()) ||
       !SetGlobal(base, arena, QbKey("imported_venue_crowd_configs"), kTypeStruct, crowd_configs.address()) ||
       !SetGlobal(base, arena, QbKey("imported_venue_encore_zones"), kTypeStruct, encore_zones.address()) ||
       !SetGlobal(base, arena, QbKey("imported_venue_visualizer_zones"), kTypeStruct, visualizer_zones.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_zones"), kTypeStruct, zones.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_venue_tone_maps"), kTypeStruct, tone_maps.address()) ||
+      !SetGlobal(base, arena, QbKey("imported_screen_fx_applied"), kTypeInteger, 0) ||
       !SetGlobal(base, arena, QbKey("imported_crowd_peds"), kTypeStruct, crowd_peds.address())) {
     REXLOG_WARN("[imported venues] the data for our scripts not made");
     return -1;

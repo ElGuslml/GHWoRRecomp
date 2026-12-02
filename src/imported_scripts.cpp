@@ -299,43 +299,79 @@ void PatchCrowdModels(Text& t) {
 }
 
 // --- The encore stage (the imported venues in imported_venue_encore_zones) -------------------------------------------
-// GH5 and Band Hero build a venue's encore stage in the career's encore transition (<zone>_Encore_Transition: the
-// zone's <zone>_CreateEncore, cameras, the riser's animation...) and mark it played (encore_transitioned_played); a
-// song after it starts with the transition restartencore (<zone>_RestartEncore_TransitionSetup: the stage as after
-// the encore) and the flags LS_ENCORE_POST on / LS_ENCORE_PRE off, which make and kill the nodes created on them. WoR
-// has the same pieces (Transition_SelectTransition, Progression_SetProgressionNodeFlags, Transition_Play's
-// "%s_%p_TransitionSetup") but never runs an imported zone's encore. A venue in imported_venue_encore_zones plays as
-// one whose encore has played: Transition_SelectTransition marks it (restartencore, and the flags through
-// Progression_SetProgressionNodeFlags, run by guitar_support_init_players before Transition_Play), and
-// Progression_SetProgressionNodeFlags runs its <zone>_CreateEncore (the pieces made by script: Sideshow's figure).
+// GH5 and Band Hero build a venue's encore stage in the career's encore transition: the song starts with the flags
+// LS_ENCORE_POST on / LS_ENCORE_PRE off (Progression_SetProgressionNodeFlags, is_encore_song), which make and kill
+// the nodes created on them, then <zone>_Encore_Transition plays (its cameras and its script table: the zone's
+// <zone>_CreateEncore when it has one, The Golden Gate's battleship sailing in, Neon Oasis' riser rising, the
+// table's closing script) and Transition_Play marks it played (encore_transitioned_played); a song after it starts
+// with the transition restartencore (<zone>_RestartEncore_TransitionSetup: the stage as after the encore). WoR has
+// the same pieces and never plays an imported zone's encore. A venue in imported_venue_encore_zones plays it at its
+// first song (Transition_SelectTransition, where WoR's own debug_encore does), with the encore's flags at every song
+// (Progression_SetProgressionNodeFlags, run by guitar_support_init_players before Transition_Play); the songs after
+// it, a retry included, start with restartencore as in GH5. (Running each zone's CreateEncore by itself was wrong:
+// The Golden Gate's is called by nothing in GH5 and makes a transition ship at the stage's centre.)
 void PatchTransitionSelect(Text& t) {
   constexpr std::string_view kPlayed = "if ( $encore_transitioned_played = true )";
   t.Insert(Need(t.Find(kPlayed), kPlayed),
-           "// Imported venues (src/imported_venues.cpp): one with its encore stage plays as after its encore.\n"
-           "if StructureContains structure = $imported_venue_encore_zones <next_zone>\n"
-           "    Change struct{encore_transitioned_played=true}\n"
+           "// Imported venues (src/imported_venues.cpp): one with its encore stage plays its encore transition first.\n"
+           "// Never online, as WoR's own Transition_SelectEncoreTransition: each machine plays its transition after\n"
+           "// start_gem_scroller's net sync, so another transition on one would start its song later.\n"
+           "if NOT InInternetMode\n"
+           "    if StructureContains structure = $imported_venue_encore_zones <next_zone>\n"
+           "        if NOT ( $encore_transitioned_played = true )\n"
+           "            Change struct{current_transition=encore}\n"
+           "            return\n"
+           "        endif\n"
+           "    endif\n"
            "endif");
 }
 
 void PatchProgressionFlags(Text& t) {
   constexpr std::string_view kBranch = "if ( <ls_encore> = 1 )";
-  constexpr std::string_view kSetup = "GetPakManCurrentName struct{map=zones}";
   t.Insert(Need(t.Find(kBranch), kBranch),
-           "// Imported venues (src/imported_venues.cpp): one with its encore stage has the encore's flags.\n"
-           "GetPakManCurrent struct{map=zones}\n"
-           "if StructureContains structure = $imported_venue_encore_zones <pak>\n"
-           "    ls_encore = 1\n"
-           "endif");
-  t.Insert(Need(t.Find(kSetup), kSetup),
-           "// Imported venues: and the pieces its encore makes by script (the transition restartencore then runs\n"
-           "// <zone>_RestartEncore_TransitionSetup, the stage as after the encore).\n"
-           "GetPakManCurrent struct{map=zones}\n"
-           "if StructureContains structure = $imported_venue_encore_zones <pak>\n"
-           "    GetPakManCurrentName struct{map=zones}\n"
-           "    FormatText checksumname = imported_encore_create \"%s_CreateEncore\" s = <pakname>\n"
-           "    if ScriptExists <imported_encore_create>\n"
-           "        <imported_encore_create>\n"
+           "// Imported venues (src/imported_venues.cpp): one with its encore stage has the encore's flags (online the\n"
+           "// normal stage: no encore transition there, see Transition_SelectTransition's insertion).\n"
+           "if NOT InInternetMode\n"
+           "    GetPakManCurrent struct{map=zones}\n"
+           "    if StructureContains structure = $imported_venue_encore_zones <pak>\n"
+           "        ls_encore = 1\n"
            "    endif\n"
+           "endif");
+}
+
+// WoR plays the encore transition for its career's transformations: its Common_Encore_Transition (a moments camera,
+// no play_intro, EndWithScript = end_song_after_transformation) ended the song as the encore ended (0 notes, "You
+// rock!") and the highway never came in. In an imported venue with its encore stage Transition_GetProps gives GH5's
+// (imported_common_encore_transition, src/imported_venues.cpp): the encore cameras, play_intro, no end.
+void PatchTransitionProps(Text& t) {
+  constexpr std::string_view kReturn = "return type_textnl = <type_textnl> common_type_textnl = <common_type_textnl> "
+                                       "Transition_Props = <Transition_Props> Common_Transition_Props = "
+                                       "<Common_Transition_Props>";
+  t.Insert(Need(t.Find(kReturn), kReturn),
+           "// Imported venues (src/imported_venues.cpp): GH5's common encore steps.\n"
+           "if ( <Common_Transition_Props> = Common_Encore_Transition )\n"
+           "    GetPakManCurrent struct{map=zones}\n"
+           "    if StructureContains structure = $imported_venue_encore_zones <pak>\n"
+           "        Common_Transition_Props = imported_common_encore_transition\n"
+           "    endif\n"
+           "endif");
+}
+
+// scriptevents_iterator takes the encore for a transformation too: the rocker transformation's script events in place
+// of the intro's, and the song's own never run (the song played without its highway). In an imported venue with its
+// encore stage the encore is a song's intro: both checks leave it.
+void PatchScriptEvents(Text& t) {
+  constexpr std::string_view kEncore = "if ( $current_transition = encore )";
+  const size_t first = Need(t.Find(kEncore), kEncore);
+  const size_t second = Need(t.Find(kEncore, first + 1), kEncore);
+  t[first] = "if ( $current_transition = encore AND <imported_encore> = 0 )";
+  t[second] = "if ( $current_transition = encore AND <imported_encore> = 0 )";
+  t.Insert(first,
+           "// Imported venues (src/imported_venues.cpp): GH5's encore is the song's intro, not a transformation.\n"
+           "imported_encore = 0\n"
+           "GetPakManCurrent struct{map=zones}\n"
+           "if StructureContains structure = $imported_venue_encore_zones <pak>\n"
+           "    imported_encore = 1\n"
            "endif");
 }
 
@@ -352,6 +388,66 @@ void PatchCreateVisualizer(Text& t) {
            "    if NOT StructureContains structure = $imported_venue_visualizer_zones <pak>");
   const size_t end = Need(t.Find("endif", i + 2), "endif");
   t.Insert(end, "    endif");
+}
+
+// The venue's screen effects as in its own game (local_docs/95, "The LUTs"). WoR's Venue_ScreenFX gives every zone but
+// Barbarian WoR's tone map (lut_default) and turns its godray on; GH5's and Band Hero's give each of their venues its
+// own LUT (GH5's desaturated ones, Band Hero's one a venue) and never turn the godray on (only a zone's silhouette mood
+// and its encore do). An imported venue gets its game's LUT (imported_venue_tone_maps, the definitions' tone_map; the
+// texture is in WoR's z_in_game or the zone's pak) and the godray off.
+constexpr std::string_view kScreenFx = R"qb(// Imported venues (src/imported_venues.cpp): the tone map of the venue's own game, and no godray.
+if StructureContains structure = $imported_venue_zones <pak>
+    if StructureContains structure = $imported_venue_tone_maps <pak>
+        imported_lut = ( $imported_venue_tone_maps . <pak> )
+        if NOT ScreenFX_FXInstanceExists viewport = <viewport> name = Tone_Map
+            ScreenFX_AddFXInstance {
+                viewport = <viewport>
+                name = Tone_Map
+                scefName = Tone_Map
+                type = tonemap
+                texture = <imported_lut>
+            }
+        else
+            ScreenFX_UpdateFXInstanceParams {
+                viewport = <viewport>
+                name = Tone_Map
+                scefName = Tone_Map
+                type = tonemap
+                texture = <imported_lut>
+            }
+        endif
+    else
+        ApplyVenueToneMap_Default viewport = <viewport>
+    endif
+    if ScreenFX_FXInstanceExists struct{viewport=bg_viewport,name=godray}
+        ScreenFX_UpdateFXInstanceParams struct{viewport=bg_viewport,name=godray,scefName=godray,type=godray,on=0,lightsource=object}
+    endif
+    return
+endif)qb";
+
+void PatchScreenFx(Text& t) {
+  constexpr std::string_view kSwitch = "switch <pak>";
+  t.Insert(Need(t.Find(kSwitch), kSwitch), kScreenFx);
+}
+
+// WoR runs Venue_ScreenFX only from the band lobby and the main menu (the tone map and the godray then stay into the
+// song); GH5 and Band Hero also run it from enable_bg_viewport_properties, as a venue's gameplay viewport comes up. In
+// an imported venue that is where its own tone map goes on (and WoR's godray off); after one, in a WoR venue, WoR's
+// own are put back the same way (imported_screen_fx_applied), so WoR's venues are as before.
+void PatchBgViewport(Text& t) {
+  constexpr std::string_view kEnd = "endscript";
+  t.Insert(Need(t.Find(kEnd), kEnd),
+           "// Imported venues (src/imported_venues.cpp): the venue's own screen effects, as GH5 runs Venue_ScreenFX here.\n"
+           "if ExistsPakManMap struct{map=zones}\n"
+           "    GetPakManCurrent struct{map=zones}\n"
+           "    if StructureContains structure = $imported_venue_zones <pak>\n"
+           "        Venue_ScreenFX\n"
+           "        Change struct{imported_screen_fx_applied=1}\n"
+           "    elseif ( $imported_screen_fx_applied = 1 )\n"
+           "        Change struct{imported_screen_fx_applied=0}\n"
+           "        Venue_ScreenFX\n"
+           "    endif\n"
+           "endif");
 }
 
 struct Patcher {
@@ -373,7 +469,11 @@ constexpr Patcher kPatchers[] = {
     {"create_crowd_models", PatchCrowdModels},
     {"Transition_SelectTransition", PatchTransitionSelect},
     {"Progression_SetProgressionNodeFlags", PatchProgressionFlags},
+    {"Transition_GetProps", PatchTransitionProps},
+    {"scriptevents_iterator", PatchScriptEvents},
     {"create_visualizer", PatchCreateVisualizer},
+    {"Venue_ScreenFX", PatchScreenFx},
+    {"enable_bg_viewport_properties", PatchBgViewport},
 };
 
 // "Elige un rockero" by game (local_docs/87 "The rocker menu by game"): the games (GH WoR first, its list the game's
