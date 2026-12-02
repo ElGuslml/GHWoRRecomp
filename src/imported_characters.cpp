@@ -561,6 +561,20 @@ int AddCharacters(uint8_t* base, rex::memory::Memory* memory, const std::vector<
         REXLOG_WARN("[imported characters] '{}': its cloth_coll_bones names no control with bones: no cloth", id);
       }
     }
+    // Large hands and the heels' difference animation as the look's own game has them (the launcher writes them for
+    // GH5's and Band Hero's looks: local_docs/95-gh5-bh-characters.md), else the like body's. create_band_member
+    // reads large_hands (get_has_large_hands_from_appearance), modelbuilder_set_difference_anim diff_anim ("none" or
+    // GH_Rocker_<diff_anim>). Not lefty: WoR lacks the left-handed strums (GH_Male_GL_*), and such a character was
+    // not drawn.
+    if (const std::string value = ch.Get("large_hands"); !value.empty()) {
+      set.push_back({QbKey("large_hands"), kTypeInteger, uint32_t(std::atoi(value.c_str()))});
+    }
+    const std::string heels = ch.Get("diff_anim");
+    if (heels == "none") {
+      drop.push_back(QbKey("diff_anim"));
+    } else if (!heels.empty()) {
+      if (const uint32_t s = GuestString(base, arena, heels)) set.push_back({QbKey("diff_anim"), kTypeString, s});
+    }
     // A song's variant (body=, SongVariants): the base look's full body, no entry of its own.
     const std::string body_of = ch.Get("body");
     const uint32_t body = body_of.empty() ? CloneStruct(base, arena, like_body, drop, set) : 0;
