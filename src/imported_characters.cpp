@@ -1045,12 +1045,13 @@ bool ReadScriptsFile(const std::string& data, std::vector<qb::Script>& scripts, 
   return true;
 }
 
-// Our scripts into the game's globals: the count put in; `loaded` gets their keys.
+// Our scripts into the game's globals: the count put in; `loaded` gets their keys. Without anything imported
+// (`with_imports` false) only online play's (imported_scripts.h), which read none of our data.
 int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memory::Memory* memory,
-                std::vector<uint32_t>& loaded) {
+                std::vector<uint32_t>& loaded, bool with_imports = true) {
   std::vector<qb::Script> scripts;
   std::string error;
-  for (std::string_view name : imported_scripts::PatchedScripts()) {
+  for (std::string_view name : imported_scripts::PatchedScripts(with_imports)) {
     std::vector<uint8_t> body;
     qb::Script s;
     if (!GameScriptBody(base, qb::Key(name), body, error) || !imported_scripts::Patch(name, body, s, &error)) {
@@ -1060,12 +1061,12 @@ int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memo
     scripts.push_back(std::move(s));
   }
   const size_t changed = scripts.size();
-  if (!imported_scripts::CompileOwn(scripts, &error)) {
+  if (!imported_scripts::CompileOwn(scripts, &error, with_imports)) {
     REXLOG_WARN("[imported characters] our scripts not compiled: {}", error);
   }
   REXLOG_INFO("[imported characters] {} of the game's scripts changed, {} of ours compiled", changed,
               scripts.size() - changed);
-  const std::string data = ReadGameFile(fs, kScriptsFile, 16u << 20);
+  const std::string data = with_imports ? ReadGameFile(fs, kScriptsFile, 16u << 20) : std::string();
   if (!data.empty()) {
     int replaced = 0, added = 0;
     if (ReadScriptsFile(data, scripts, replaced, added)) {
@@ -1099,6 +1100,15 @@ int LoadScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base, rex::memo
   return put;
 }
 
+// Online play's scripts alone (nothing imported here; a friend's imported rocker or venue is still handled).
+void LoadOnlineScripts(rex::filesystem::VirtualFileSystem* fs, uint8_t* base) {
+  rex::system::KernelState* kernel = rex::system::kernel_state();
+  if (!kernel || !kernel->memory()) return;
+  std::vector<uint32_t> loaded;
+  const int put = LoadScripts(fs, base, kernel->memory(), loaded, false);
+  REXLOG_INFO("[imported characters] online play's scripts loaded alone ({})", put);
+}
+
 }  // namespace
 
 // [[midasm_hook]] 0x825084CC (hooks/imported_characters.toml; sub_82508470 = LoadArchive, at bl 0x82507B48): r3 the
@@ -1123,6 +1133,7 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
   if (present.empty() && !venues) {
     REXLOG_INFO("[imported characters] no pak\\archive\\cas_imported_<game>.pak and no imported venue: nothing "
                 "imported");
+    LoadOnlineScripts(fs, base);
     return;
   }
   PPCContext* ctx = LiveContext(r1);
@@ -1176,6 +1187,7 @@ void GHWoRImportedArchiveHook(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4,
                 archive, defined("character"), defined("instrument"), defined("instrument_preset"));
   }
   if (!registered && !venues) {
+    LoadOnlineScripts(fs, base);
     return;
   }
   // The instruments and their presets (any pack's), apart from the characters.

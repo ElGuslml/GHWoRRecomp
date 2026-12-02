@@ -233,11 +233,16 @@ void PatchVocals(Text& t) {
 
 // --- is_venue_unlocked (the imported venues, src/imported_venues.cpp) ------------------------------------------------
 // An imported venue is unlocked, with no tag of its own in the save (setup_generalvenuetags never names it).
+// Online they are locked: every player would need the venue (the lists, Party Play's and the random choices leave it
+// out, band_lobby_pick_default_venue takes a venue of the game's).
 void PatchVenueUnlocked(Text& t) {
   constexpr std::string_view kDebug = "if NOT StructureContains structure = ( $LevelZones . <venue> ) debug_only";
   t.Insert(Need(t.Find(kDebug), kDebug),
-           "// Imported venues (src/imported_venues.cpp): unlocked, with no tag in the save.\n"
+           "// Imported venues (src/imported_venues.cpp): unlocked, with no tag in the save; never online.\n"
            "if StructureContains structure = $imported_venue_ids <venue>\n"
+           "    if InInternetMode\n"
+           "        return struct{false}\n"
+           "    endif\n"
            "    return struct{true}\n"
            "endif");
 }
@@ -245,11 +250,13 @@ void PatchVenueUnlocked(Text& t) {
 // --- band_lobby_build_select_venue_submenu (the venue menu by game) --------------------------------------------------
 // With imported venues it opens our games level (kVenueScripts); with wor_list (its "GH WoR" element) the game's own
 // list, whose back goes to the games level.
-constexpr std::string_view kVenueGamesFirst = R"qb(// Imported venues (src/imported_venues.cpp): the games level first.
+constexpr std::string_view kVenueGamesFirst = R"qb(// Imported venues (src/imported_venues.cpp): the games level first (online only the game's list).
 if NOT GotParam struct{wor_list}
-    if imported_venue_menu_has_games
-        imported_build_venue_games player = <player> submenu_index = <submenu_index>
-        return
+    if NOT InInternetMode
+        if imported_venue_menu_has_games
+            imported_build_venue_games player = <player> submenu_index = <submenu_index>
+            return
+        endif
     endif
 endif)qb";
 
@@ -526,11 +533,50 @@ void PatchPakManDeInit(Text& t) {
   t.Insert(Need(t.Find(kZoneName), kZoneName), kPakManDeInit);
 }
 
+// --- Online play (loaded with or without anything imported: kOnlineScripts) ------------------------------------------
+// The host's venue reaches the others as a checksum (net_songlist_continue_msg, net_set_randomized_playlist: the
+// host's quickplay_choose_random_venue picks among LevelZoneArray, which has no imported venue). A venue this machine
+// does not have (a player with other packs) would fail its load: it becomes the game's default venue.
+constexpr std::string_view kNetVenue = R"qb(// Imported venues (src/imported_venues.cpp): a venue this machine lacks becomes the game's default.
+if NOT StructureContains structure = $LevelZones <level_checksum>
+    level_checksum = ( $Default_Venue )
+endif)qb";
+
+void PatchNetSongVenue(Text& t) {
+  constexpr std::string_view kRequire = "RequireParams struct{[n:song_checksum,level_checksum],all}";
+  t.Insert(Need(t.Find(kRequire), kRequire) + 1, kNetVenue);
+}
+
+void PatchNetPlaylistVenue(Text& t) {
+  constexpr std::string_view kRequire = "RequireParams struct{[n:level_checksum,randomized_playlist,host_rush_scene],all}";
+  t.Insert(Need(t.Find(kRequire), kRequire) + 1, kNetVenue);
+}
+
+// A remote player's rocker comes as an appearance (start_song_got_net_appearance, from the network's message: a part
+// this machine lacks would be our GHWoRCasLookupMissHook's stand-in, a stock look). When the appearance names a CAS
+// part this machine does not have (an imported character or instrument of a pack it lacks), the player comes as a
+// random rocker of the game's: the script's own userandomplayer path.
+void PatchNetAppearance(Text& t) {
+  constexpr std::string_view kRandom = "if GotParam struct{userandomplayer}";
+  t.Insert(Need(t.Find(kRandom), kRandom),
+           "// Imported characters (src/imported_characters.cpp): a rocker with a part this machine lacks comes as a\n"
+           "// random rocker of the game's.\n"
+           "if NOT GotParam struct{userandomplayer}\n"
+           "    if NOT imported_appearance_here appearance = <appearance>\n"
+           "        userandomplayer = true\n"
+           "    endif\n"
+           "endif");
+}
+
 struct Patcher {
   std::string_view name;
   void (*patch)(Text&);
+  bool always = false;  // online play's: patched with or without anything imported
 };
 constexpr Patcher kPatchers[] = {
+    {"net_songlist_continue_msg", PatchNetSongVenue, true},
+    {"net_set_randomized_playlist", PatchNetPlaylistVenue, true},
+    {"start_song_got_net_appearance", PatchNetAppearance, true},
     {"cas_drum_stick_bake_transforms", PatchSticks},
     {"create_band_member", PatchBandMember},
     {"register_initial_character_profiles", PatchRegister},
@@ -1132,11 +1178,53 @@ endif
 endscript
 )qb";
 
+// Online play's (loaded with or without anything imported).
+constexpr std::string_view kOnlineScripts = R"qb(
+// true when this machine has the CAS part <imported_desc> of <part>. GetActualCASOptionStruct (no_resolve: no alias
+// followed) merges the part's struct into our params: a part this machine lacks is GHWoRCasLookupMissHook's stand-in,
+// of another desc_id (or nothing, with the imported characters off).
+script imported_cas_part_here
+RequireParams struct{[n:part,imported_desc],all}
+if NOT GetActualCASOptionStruct part = <part> desc_id = <imported_desc> no_resolve dont_assert
+    return struct{false}
+endif
+if GotParam struct{desc_id}
+    if NOT ChecksumEquals a = <desc_id> b = <imported_desc>
+        return struct{false}
+    endif
+endif
+return struct{true}
+endscript
+
+// true when this machine has every CAS part <appearance> names (the parts of master_editable_list).
+script imported_appearance_here
+RequireParams struct{[n:appearance],all}
+GetArraySize ( $master_editable_list )
+imported_count = <array_size>
+imported_i = 0
+begin
+    imported_part = ( ( $master_editable_list [ <imported_i> ] ) . part )
+    if StructureContains structure = <appearance> <imported_part>
+        imported_piece = ( <appearance> . <imported_part> )
+        if StructureContains structure = <imported_piece> desc_id
+            if NOT imported_cas_part_here part = <imported_part> imported_desc = ( <imported_piece> . desc_id )
+                return struct{false}
+            endif
+        endif
+    endif
+    imported_i = ( <imported_i> + 1 )
+repeat <imported_count>
+return struct{true}
+endscript
+)qb";
+
 }  // namespace
 
-std::vector<std::string_view> PatchedScripts() {
+std::vector<std::string_view> PatchedScripts(bool with_imports) {
   std::vector<std::string_view> names;
-  for (const Patcher& p : kPatchers) names.push_back(p.name);
+  for (const Patcher& p : kPatchers) {
+    if (with_imports || p.always) names.push_back(p.name);
+  }
   return names;
 }
 
@@ -1178,7 +1266,9 @@ bool Patch(std::string_view name, std::span<const uint8_t> body, qb::Script& out
   return true;
 }
 
-bool CompileOwn(std::vector<qb::Script>& out, std::string* error) {
+bool CompileOwn(std::vector<qb::Script>& out, std::string* error, bool with_imports) {
+  if (!qb::CompileFile(kOnlineScripts, out, error)) return false;
+  if (!with_imports) return true;
   return qb::CompileFile(kOwnScripts, out, error) && qb::CompileFile(kBandScripts, out, error) &&
          qb::CompileFile(kVenueScripts, out, error);
 }

@@ -13,14 +13,16 @@
 
 namespace imported_scripts {
 
-// The names of the game's scripts we change.
-std::vector<std::string_view> PatchedScripts();
+// The names of the game's scripts we change: all of them with something imported (`with_imports`), else only online
+// play's (a remote rocker or venue this machine lacks), which need none of our data.
+std::vector<std::string_view> PatchedScripts(bool with_imports = true);
 
 // The game's script `name` (its body as qb.pab holds it) with our lines in `out`; false with `error` when its text is
 // not the one we know (a line we look for missing) or it does not compile.
 bool Patch(std::string_view name, std::span<const uint8_t> body, qb::Script& out, std::string* error = nullptr);
 
-// Our own scripts ("Elige un rockero" by game and its helpers), appended to `out`.
-bool CompileOwn(std::vector<qb::Script>& out, std::string* error = nullptr);
+// Our own scripts ("Elige un rockero" by game and its helpers), appended to `out`: online play's always, the others
+// with something imported.
+bool CompileOwn(std::vector<qb::Script>& out, std::string* error = nullptr, bool with_imports = true);
 
 }  // namespace imported_scripts
