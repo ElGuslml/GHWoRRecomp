@@ -67,7 +67,7 @@ class GhworApp : public rex::ReXApp {
     auto exe_dir = rex::filesystem::GetExecutableFolder();
     ghwor::EnsureDefaultConfig(exe_dir / GAME_CONFIG);
     if (!rex::ReXApp::SetupEnvironment()) return false;
-    REXLOG_INFO("[startup] User data: {}", user_data_root().string());
+    REXLOG_INFO("[startup] User data: {}", rex::path_to_utf8(user_data_root()));
     ghwor::LogModPacks();
     REXLOG_INFO("[startup] {}", native_x_renderer::Describe());
     if (!rex::cvar::Query<bool>("achievements_cache_only") && !native_x_renderer::ToolModeRequested() &&

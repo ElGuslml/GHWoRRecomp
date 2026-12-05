@@ -11,6 +11,7 @@
 
 #include <native_x_renderer/native_x_renderer.h>
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 
 #include <algorithm>
@@ -148,7 +149,7 @@ void Configure() {
   // A random one: the folder's pictures, or the favorites there.
   std::vector<std::string> all;
   for (const auto& entry : std::filesystem::directory_iterator(state.folder, error)) {
-    const std::string ext = Lower(entry.path().extension().string());
+    const std::string ext = Lower(rex::path_to_utf8(entry.path().extension()));
     if (entry.is_regular_file(error) &&
         (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga")) {
       const std::u8string name = entry.path().filename().u8string();

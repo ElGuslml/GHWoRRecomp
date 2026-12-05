@@ -579,7 +579,7 @@ bool CheckGameFiles(const std::filesystem::path& game_root) {
   std::filesystem::path exe = game_root / GAME_XEX;
   std::ifstream f(exe, std::ios::binary);
   if (!f) {
-    REXLOG_ERROR("[startup] Game files not found: {} does not exist", exe.string());
+    REXLOG_ERROR("[startup] Game files not found: {} does not exist", rex::path_to_utf8(exe));
 #ifdef _WIN32
     ShowMessage(L"Game files not found.\n\n"
                 L"Copy the files of your " GAME_TITLE " (Xbox 360) disc into:\n" +
@@ -591,11 +591,11 @@ bool CheckGameFiles(const std::filesystem::path& game_root) {
   std::vector<char> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   uint32_t crc = Crc32(data);
   if (crc == kGameExecutableCrc32) {
-    REXLOG_INFO("[startup] {}: CRC32 {:08X} (expected version)", exe.string(), crc);
+    REXLOG_INFO("[startup] {}: CRC32 {:08X} (expected version)", rex::path_to_utf8(exe), crc);
     return true;
   }
   REXLOG_WARN("[startup] {}: CRC32 {:08X}, expected {:08X}: a different version of the game",
-              exe.string(), crc, kGameExecutableCrc32);
+              rex::path_to_utf8(exe), crc, kGameExecutableCrc32);
 #ifdef _WIN32
   int answer = ShowMessage(L"" GAME_XEX " is not the version this build was recompiled from "
                            L"(CRC32 " + Hex32(crc) + L", expected " + Hex32(kGameExecutableCrc32) +

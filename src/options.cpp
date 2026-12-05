@@ -104,7 +104,7 @@ void LoadLauncherOptions(const std::filesystem::path& options_path,
   // below shows the effective values (otherwise LoadConfig keeps them pending and applies them
   // when they register). It stays loaded: LoadGpuPlugin opens the same DLL later.
   if (!LoadLibraryW(gpu_plugin_path.c_str())) {
-    REXLOG_WARN("[options] Could not load {} ({})", gpu_plugin_path.string(), GetLastError());
+    REXLOG_WARN("[options] Could not load {} ({})", rex::path_to_utf8(gpu_plugin_path), GetLastError());
   }
 #endif
 
@@ -114,7 +114,7 @@ void LoadLauncherOptions(const std::filesystem::path& options_path,
     rex::cvar::LoadConfig(options_path);
   } else {
     REXLOG_INFO("[options] {} does not exist: using " GAME_CONFIG " (" GAME_LAUNCHER " creates it)",
-                options_path.string());
+                rex::path_to_utf8(options_path));
   }
 
   // The frame rate (src/framerate.cpp): above 60 the emulated vertical blank runs at that rate (the SDK's
